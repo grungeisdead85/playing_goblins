@@ -36,9 +36,10 @@ This changes every goblin in the world, not only the player's.
 	[CANOPENDOORS]
 	playing_goblins: vanilla had BONECARN, NO_DRINK and NO_EAT here. Goblins
 	now eat and drink, and by default eat meat only: CARNIVORE (no plants)
-	and vanilla's BONECARN (bones too). The "Carnivorous goblins" switch on
-	the Standing Orders screen clears both at run time for a fort that wants
-	omnivores (scripts_modinstalled/internal/playing_goblins/diet.lua).
+	and vanilla's BONECARN (kept as vanilla had it; the wiki says it means
+	eating bones, but no goblin was seen eating bones in play, 2026-11-28).
+	The "Goblin diet" switch on the Standing Orders screen clears both at
+	run time for a fort that wants omnivores (scripts_modinstalled/internal/playing_goblins/diet.lua).
 	[CARNIVORE][BONECARN]
 	[PREFSTRING:terrifying features]
 	[NOCTURNAL]
