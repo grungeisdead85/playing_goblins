@@ -7,10 +7,10 @@ Why a new entity
   works under either, and leaves EVIL as the raiders it always was.
   Only vanilla item IDs are listed here, so this loads under vanilla and
   under any overhaul that keeps those IDs (AACO cuts and redefines every one
-  of them under the same ID). An overhaul's EXTRA gear is not named here:
-  scripts_modinstalled/internal/playing_goblins/gear.lua copies whatever the
-  loaded EVIL and MOUNTAIN entities permit into goblin civs at fort load,
-  so no overhaul is ever named or detected.
+  of them under the same ID). No overhaul is named or detected. Checked in
+  an AACO world (2026-11-28): the goblin civ already held every item AACO's
+  EVIL permits (26 weapon types against EVIL's 24), so nothing extra is
+  needed to pick up an overhaul's gear.
 
 Where the tokens come from
   Goblin culture (gear, symbols, ethics, values, sites, babysnatching): EVIL.

@@ -67,8 +67,8 @@
 --   reaches the shop, with neither, so DFHack takes it for a cancellation
 --   and onJobCompleted never fires (seen in play 2026-11-28: the butchered
 --   goblin's parts were freed, the slaughtered captive's were not).
---   The overlays in playing-goblins.lua set the mark on caged and chained
---   sapients, from the unit's sheet or the cage's.
+--   The overlays in playing-goblins.lua set the mark on caged sapients,
+--   from the unit's sheet or the cage's.
 --
 -- THE JOB SHAPE (measured 2026-11-27, Making Fuel's recipe, R25):
 --   One filter, sealed to the chosen corpse (its type, subtype and exact
@@ -206,11 +206,15 @@ end
 -- CAPTIVES AND THE SLAUGHTER MARK (used by the overlays)
 -- ==========================================
 -- A captive here is a living sapient (CAN_LEARN, the same caste flag DF's
--- butcherable test reads) that is caged or chained. Only sapients: DF's own
--- menus already handle animals, and sapients are what was tested.
+-- butcherable test reads) that is caged. Only sapients: DF's own menus
+-- already handle animals, and sapients are what was tested.
+-- CAGES ONLY. Chains were tried (2026-11-28) and dropped: the chained unit
+-- walked off its chain, lost flags1.chained while the chain still pointed
+-- at it, and was never slaughtered. A cage holds its unit; a chain does
+-- not, and slaughter needs the unit to stay put until fetched.
 function is_captive(u)
     if not u or dfhack.units.isDead(u) then return false end
-    if not (u.flags1.caged or u.flags1.chained) then return false end
+    if not u.flags1.caged then return false end
     return dfhack.units.casteFlagSet(u.race, u.caste, df.caste_raw_flags.CAN_LEARN)
 end
 
