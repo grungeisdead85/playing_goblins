@@ -9,7 +9,7 @@ How
   Troll, blind cave ogre and beak dog are goblin animals in vanilla (only
   civs with USE_EVIL_ANIMALS get them). The giant cave spider and voracious
   cave crawler are CAVE animals: dwarves can have them too, and they gain
-  the same training in dwarven forts (Jay's call, 2026-11-28).
+  the same training in dwarven forts (decided 2026-11-28).
   Surface OGRE is not here: it has no pet tokens, so no civ ever brings
   one; only the blind cave ogre appears in the goblin embark list.
 
@@ -27,15 +27,19 @@ Training (vanilla gives none of these any training)
   SPIDER_CAVE_GIANT        war and hunting
   VORACIOUS_CAVE_CRAWLER   war
 
-Jay, 2026-11-28: the training options appeared in play for these
+2026-11-28: the training options appeared in play for these
 (troll and blind cave ogre included, though both carry CAN_LEARN).
 
-Vermin (vanilla gives HUNTS_VERMIN only to the cat and the peregrine
-falcon, and goblins get no cats: their entity has no COMMON_DOMESTIC_PET)
-  BUGBAT   HUNTS_VERMIN. A cave animal goblins already get (PET_EXOTIC,
-           PETVALUE 20, the cat's price). Jay's pick, 2026-11-28. Being a
-           cave animal, dwarven bugbats hunt vermin too. UNTESTED: that DF
-           lets a creature this size (10000 grown, a cat is 5000) do it.
+Vermin (vanilla: the cat walks after vermin with HUNTS_VERMIN; the
+peregrine falcon, a flier, has DIVE_HUNTS_VERMIN instead, as do the birds
+in the creature_birds_new mod. Goblins get no cats: their entity has no
+COMMON_DOMESTIC_PET)
+  BUGBAT   DIVE_HUNTS_VERMIN. A cave animal goblins already get (PET_EXOTIC,
+           PETVALUE 20, the cat's price). Chosen 2026-11-28. It is a
+           FLIER, so it gets the fliers' token: HUNTS_VERMIN was tried
+           first and no bugbat hunted. Being a cave animal, dwarven
+           bugbats hunt vermin too. UNTESTED: that DF lets a creature this
+           size (10000 grown, a cat is 5000) do it.
 
 [OBJECT:CREATURE]
 
@@ -59,4 +63,4 @@ falcon, and goblins get no cats: their entity has no COMMON_DOMESTIC_PET)
   [TRAINABLE_WAR]
 
 [SELECT_CREATURE:BUGBAT]
-  [HUNTS_VERMIN]
+  [DIVE_HUNTS_VERMIN]

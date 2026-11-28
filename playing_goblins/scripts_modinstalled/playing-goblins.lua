@@ -120,18 +120,23 @@ end
 --
 -- ONE TABLE FOR ALL SWITCHES. Each row names its label, its hotkey and how
 -- to read and write it, so the panel is built from this list alone.
+-- Livestock comes first and is the only row shown in a fort of another
+-- race (goblin_only marks the rest), so it never leaves a gap above it.
 local SWITCHES = {
-    { id = 'outsiders', key = 'CUSTOM_CTRL_E', label = 'Butcher enemies, strangers, wild',
-      get = function() return butchery.get_switch('outsiders') end,
-      set = function(on) butchery.set_switch('outsiders', on) end },
     { id = 'livestock', key = 'CUSTOM_CTRL_L', label = 'Butcher dead livestock (not pets)',
       get = function() return butchery.get_switch('livestock') end,
       set = function(on) butchery.set_switch('livestock', on) end },
+    { id = 'outsiders', key = 'CUSTOM_CTRL_E', label = 'Butcher enemies, strangers, wild',
+      goblin_only = true,
+      get = function() return butchery.get_switch('outsiders') end,
+      set = function(on) butchery.set_switch('outsiders', on) end },
     { id = 'own_dead', key = 'CUSTOM_CTRL_O', label = 'Butcher our own dead and pets',
+      goblin_only = true,
       get = function() return butchery.get_switch('own_dead') end,
       set = function(on) butchery.set_switch('own_dead', on) end },
     -- options turn this row from On/Off into a named choice
     { id = 'carnivore', key = 'CUSTOM_CTRL_M', label = 'Goblin diet:',
+      goblin_only = true,
       options = { { label = 'Carnivorous', value = true, pen = COLOR_RED },
                   { label = 'Omnivorous', value = false, pen = COLOR_GREEN } },
       get = function() return diet.is_carnivore() end,
@@ -152,7 +157,7 @@ GoblinSwitches.ATTRS{
 
 function GoblinSwitches:init()
     local views = {
-        widgets.Label{ frame = { t = 0, l = 0 }, text = 'Goblins:' },
+        widgets.Label{ frame = { t = 0, l = 0 }, text = 'playing_goblins:' },
     }
     for i, sw in ipairs(SWITCHES) do
         -- A row with options is a CycleHotkeyLabel (its own labels); the
@@ -165,6 +170,9 @@ function GoblinSwitches:init()
             key = sw.key,
             label = sw.label,
             options = sw.options,
+            visible = function()
+                return not sw.goblin_only or (butchery ~= nil and butchery.is_goblin_fort())
+            end,
             on_change = function(on)
                 if active then sw.set(on) end
             end,
@@ -192,14 +200,15 @@ end
 -- one once the unit carries the mark (flags2.slaughter), switches or not
 -- (seen in play 2026-11-28). The engine turns the parts into food.
 -- Two places to set it, since DF's cage sheet does not open the captive's
--- unit sheet (Jay, 2026-11-28):
+-- unit sheet (seen in play, 2026-11-28):
 --   CaptiveMark  on the unit sheet (focus string from DFHack's keybinding
 --                docs), for a caged or chained sapient
 --   CageMarks    on a cage, one clickable row per captive inside
 -- Positions are first guesses; gui/overlay moves them and keeps the place.
 
+-- Captive marks are a goblin fort feature.
 local function engine_ready()
-    return active and butchery ~= nil
+    return active and butchery ~= nil and butchery.is_goblin_fort()
 end
 
 CaptiveMark = defclass(CaptiveMark, overlay.OverlayWidget)

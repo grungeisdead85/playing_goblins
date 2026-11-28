@@ -7,11 +7,11 @@
 -- item IDs, so it loads under vanilla and under any overhaul that keeps
 -- those IDs (AACO does: it cuts and redefines every one of them). What the
 -- raws cannot do is pick up an overhaul's EXTRA items without naming them,
--- and the mod must not name AACO or any other overhaul (Jay, 2026-11-28:
--- it has to work with real AACO, his modified copy, and neither).
+-- and the mod must not name AACO or any other overhaul (2026-11-28: it
+-- has to work with real AACO, a modified copy of it, and neither).
 --
 -- SO THIS READS THE LOADED RAWS INSTEAD. Our entity was built from two
--- vanilla entities, and every overhaul in Jay's stack defines both:
+-- vanilla entities, and every overhaul in the tested stack defines both:
 --   EVIL      the goblin civ: diggers, weapons, ammo, armour, shields
 --   MOUNTAIN  the dwarven civ: fort tools, trap parts, siege ammo, toys
 -- Whatever those two permit in THIS install is added to every goblin civ

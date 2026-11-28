@@ -5,7 +5,7 @@
 -- ==========================================
 -- Goblins eat meat only by default: the creature raws give every goblin
 -- caste CARNIVORE (meat, not plants) and BONECARN (bones too, as vanilla
--- goblins had). Jay's decision, 2026-11-28: carnivore by default,
+-- goblins had). Decided 2026-11-28: carnivore by default,
 -- omnivore on a switch, saved per fort.
 --
 -- HOW THE SWITCH WORKS

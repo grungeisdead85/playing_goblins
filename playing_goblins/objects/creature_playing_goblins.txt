@@ -226,8 +226,8 @@ This changes every goblin in the world, not only the player's.
 	[BABY:1]
 	[GENERAL_BABY_NAME:goblin whelp:goblin whelps]
 	[BABYNAME:goblin whelp:goblin whelps]
-	playing_goblins: adulthood stays at vanilla's 18 on purpose (Jay,
-	2026-11-28). A younger adult age was tried and dropped.
+	playing_goblins: adulthood stays at vanilla's 18 on purpose
+	(2026-11-28). A younger adult age was tried and dropped.
 	[CHILD:18]
 	[GENERAL_CHILD_NAME:goblin brat:goblin brats]
 	[CHILDNAME:goblin brat:goblin brats]

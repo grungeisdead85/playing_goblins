@@ -4,9 +4,17 @@
 -- PLAYING GOBLINS: BUTCHERY
 -- ==========================================
 -- Goblins butcher and eat any creature: enemies and strangers, their own
--- dead livestock, and (if the player allows it) their own dead citizens
--- and pets. Three switches, set on DF's Standing Orders screen by the
--- overlay in playing-goblins.lua, decide which.
+-- dead livestock, and their own dead citizens and pets. Three switches, set
+-- on DF's Standing Orders screen by the overlay in playing-goblins.lua,
+-- decide which. All default to on (2026-11-28: "if you don't like goblins,
+-- switch it or play leaf-eaters").
+--
+-- ANY RACE GETS THE LIVESTOCK SWITCH. In a fort of any other race, with
+-- this mod loaded, only "livestock" acts: DF refusing perfectly good llama
+-- corpses is a vanilla annoyance. Outsiders and our own dead (the
+-- sapient switches) act only in a goblin fort, decided by the fort civ's
+-- race (is_goblin_fort below). Pets fall under own_dead, so a dwarven fort
+-- never butchers its pets.
 --
 -- DF DOES THE BUTCHERY. This file only posts the job and gets out of the
 -- way. Everything below rests on DF's own code, read from the 53.17 STEAM
@@ -46,11 +54,19 @@
 --   parts come out flagged dead_dwarf like a butchered corpse's, and stay
 --   uneaten. So every slaughter job on a butcher shop is tracked too: the
 --   poll notes the unit and item_next_id when it first sees the job, and
---   on completion the products are unflagged, whatever the switches say
+--   once the job is gone AND the unit is dead, the products are unflagged,
+--   whatever the switches say
 --   (marking a unit is the decision). If anything was unflagged and the
 --   unit counted as ours, it is released as for our own dead, so DF does
 --   not send the parts to a tomb. A vanilla livestock slaughter makes no
 --   flagged parts, so nothing of it is touched.
+--   WHY THE POLL AND NOT THE COMPLETION EVENT: DFHack counts a job as
+--   completed only if it last saw completion_timer at 0, or the worker's
+--   job action timer about to expire (EventManager.cpp,
+--   manageJobCompletedEvent). A slaughter job ends the moment the animal
+--   reaches the shop, with neither, so DFHack takes it for a cancellation
+--   and onJobCompleted never fires (seen in play 2026-11-28: the butchered
+--   goblin's parts were freed, the slaughtered captive's were not).
 --   The overlays in playing-goblins.lua set the mark on caged and chained
 --   sapients, from the unit's sheet or the cage's.
 --
@@ -114,9 +130,12 @@ local function default_state()
     return {
         outsiders = true,    -- enemies, visitors and wild creatures
         livestock = true,    -- our tame animals, never pets
-        own_dead  = false,   -- our citizens and pets: off until chosen
+        own_dead  = true,    -- our citizens and pets
         jobs = {},
         slaughter = {},      -- [job id] = {unit, race, shop, first_item, gone}
+        -- Running totals for the status line: the job notes above vanish
+        -- once handled, so these are what show the engine did its work.
+        freed = { butchered = 0, slaughtered = 0 },
     }
 end
 
@@ -132,10 +151,31 @@ local function load()
     utils.assign(state, dfhack.persistent.getSiteData(SITE_KEY, {}))
     state.jobs = state.jobs or {}
     state.slaughter = state.slaughter or {}
+    state.freed = state.freed or { butchered = 0, slaughtered = 0 }
 end
 
 function get_switch(name)
     return state[name] and true or false
+end
+
+-- ---- GOBLIN FORT OR NOT ----
+-- The fort civ's race, read once per start (a fort's civ never changes).
+goblin_fort = goblin_fort or false
+
+local function read_goblin_fort()
+    local civ = df.historical_entity.find(df.global.plotinfo.civ_id)
+    local cr = civ and df.global.world.raws.creatures.all[civ.race]
+    return cr ~= nil and cr.creature_id == 'GOBLIN'
+end
+
+function is_goblin_fort()
+    return goblin_fort
+end
+
+-- Does this switch act in this fort? Livestock everywhere, the rest only
+-- for goblins.
+local function acts(name)
+    return state[name] and (name == 'livestock' or goblin_fort)
 end
 
 function set_switch(name, on)
@@ -264,7 +304,7 @@ local function pick_corpse(shop, taken)
         if not taken[it.id] and corpse_ok(it) then
             local unit = df.unit.find(it.unit_id)
             local switch, release = classify(unit)
-            if state[switch] then
+            if acts(switch) then
                 local x, y, z = dfhack.items.getPosition(it)
                 if x then
                     local ip = xyz2pos(x, y, z)
@@ -419,10 +459,11 @@ local function slaughteree_of(job)
     end
 end
 
--- Products of a finished slaughter become food. rec comes from the poll;
--- if the job finished before any poll saw it (the animal was already at
--- the shop), it is built here from the job itself, with first_item 0, so
--- every flagged part of that creature in the shop is cleared.
+-- Products of a finished slaughter become food. Called by the poll with
+-- its note (job is nil then), and by on_completed in case DFHack ever does
+-- report a slaughter as completed. With no note, rec is built from the job
+-- itself, with first_item 0, so every flagged part of that creature in the
+-- shop is cleared.
 local function slaughter_done(job, rec)
     if not rec then
         local u = slaughteree_of(job)
@@ -432,7 +473,9 @@ local function slaughter_done(job, rec)
     end
     local shop = df.building.find(rec.shop)
     if not shop then return end
-    if unflag_products(shop, rec) == 0 then return end
+    local n = unflag_products(shop, rec)
+    if n == 0 then return end
+    state.freed.slaughtered = (state.freed.slaughtered or 0) + 1
     -- Same reason as on_completed below: a unit DF still counts as ours
     -- would have its unflagged parts sent to a tomb, forever.
     local u = df.unit.find(rec.unit)
@@ -457,7 +500,9 @@ local function on_completed(job)
     if not rec then return end
     state.jobs[key] = nil
     local shop = df.building.find(rec.shop)
-    if shop then unflag_products(shop, rec) end
+    if shop and unflag_products(shop, rec) > 0 then
+        state.freed.butchered = (state.freed.butchered or 0) + 1
+    end
     -- NO restore here. The body is butchered: put the unit back to our
     -- civ and DF counts him as ours again and sends his remains (the parts
     -- we just unflagged) to his tomb, where the coffin refuses them,
@@ -493,13 +538,22 @@ local function poll()
             end
         end
     end
-    -- A slaughter job that ended without completing just loses its note.
+    -- A noted slaughter job that is gone: if its unit is dead, it was
+    -- slaughtered (see the header for why the completion event misses
+    -- these), so its parts become food now. A live unit means the job was
+    -- cancelled, and the note goes after the grace polls.
     for key, rec in pairs(state.slaughter) do
         if live[tonumber(key)] then
             rec.gone = 0
         else
-            rec.gone = (rec.gone or 0) + 1
-            if rec.gone >= GONE_GRACE then state.slaughter[key] = nil end
+            local u = df.unit.find(rec.unit)
+            if u and dfhack.units.isDead(u) then
+                slaughter_done(nil, rec)
+                state.slaughter[key] = nil
+            else
+                rec.gone = (rec.gone or 0) + 1
+                if rec.gone >= GONE_GRACE then state.slaughter[key] = nil end
+            end
             changed = true
         end
     end
@@ -517,7 +571,7 @@ local function poll()
     end
 
     -- ---- NEW JOBS ----
-    if state.outsiders or state.livestock or state.own_dead then
+    if acts('outsiders') or acts('livestock') or acts('own_dead') then
         local taken = {}
         for _, b in ipairs(shops) do
             if shop_free(b) then
@@ -539,6 +593,7 @@ end
 function start()
     if running then return end
     load()
+    goblin_fort = read_goblin_fort()
     eventful.onJobCompleted[EVENT_KEY] = function(j) pcall(on_completed, j) end
     eventful.enableEvent(eventful.eventType.JOB_COMPLETED, 0)
     repeatUtil.scheduleEvery(REPEAT_KEY, POLL_TICKS, 'ticks', function()
@@ -563,10 +618,15 @@ end
 
 -- A one-line summary for the playing-goblins command.
 function status()
-    local n = 0
+    local n, s = 0, 0
     for _ in pairs(state.jobs) do n = n + 1 end
-    return ('outsiders %s, livestock %s, own dead %s; %d butcher jobs in flight'):format(
+    for _ in pairs(state.slaughter) do s = s + 1 end
+    -- "in flight" counts only jobs not yet handled; "freed" counts bodies
+    -- whose parts were made food, in this fort, ever.
+    return ('%s fort; outsiders %s, livestock %s, own dead %s; in flight: %d butcher, %d slaughter; freed so far: %d butchered, %d slaughtered'):format(
+        goblin_fort and 'goblin' or 'non-goblin (livestock only)',
         get_switch('outsiders') and 'on' or 'off',
         get_switch('livestock') and 'on' or 'off',
-        get_switch('own_dead') and 'on' or 'off', n)
+        get_switch('own_dead') and 'on' or 'off', n, s,
+        state.freed.butchered or 0, state.freed.slaughtered or 0)
 end
