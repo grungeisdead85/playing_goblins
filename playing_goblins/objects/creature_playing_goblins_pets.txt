@@ -1,0 +1,62 @@
+creature_playing_goblins_pets
+
+playing_goblins: goblin war beasts. Embark and trade values, and training.
+
+How
+  SELECT_CREATURE reopens an existing creature and adds the tokens that
+  follow; nothing else about it changes. CONFIRMED WORKING 2026-11-28: troll
+  and manera embark prices changed as expected.
+  Troll, blind cave ogre and beak dog are goblin animals in vanilla (only
+  civs with USE_EVIL_ANIMALS get them). The giant cave spider and voracious
+  cave crawler are CAVE animals: dwarves can have them too, and they gain
+  the same training in dwarven forts (Jay's call, 2026-11-28).
+  Surface OGRE is not here: it has no pet tokens, so no civ ever brings
+  one; only the blind cave ogre appears in the goblin embark list.
+
+Values (embark cost reads as about half of PETVALUE: beak dog PETVALUE 50
+costs 26, blind cave ogre PETVALUE 500 costs about 250)
+  TROLL   300  about 150 points; vanilla has none, so it cost 1 point
+  MANERA   50  about 25 points; same reason
+
+Training (vanilla gives none of these any training)
+  TRAINABLE_WAR   war training only
+  TRAINABLE       war and hunting training
+  TROLL, BLIND_CAVE_OGRE   war: big brutes, goblin muscle
+  BEAK_DOG                 war and hunting: already rides and is a common
+                           domestic animal
+  SPIDER_CAVE_GIANT        war and hunting
+  VORACIOUS_CAVE_CRAWLER   war
+
+Jay, 2026-11-28: the training options appeared in play for these
+(troll and blind cave ogre included, though both carry CAN_LEARN).
+
+Vermin (vanilla gives HUNTS_VERMIN only to the cat and the peregrine
+falcon, and goblins get no cats: their entity has no COMMON_DOMESTIC_PET)
+  BUGBAT   HUNTS_VERMIN. A cave animal goblins already get (PET_EXOTIC,
+           PETVALUE 20, the cat's price). Jay's pick, 2026-11-28. Being a
+           cave animal, dwarven bugbats hunt vermin too. UNTESTED: that DF
+           lets a creature this size (10000 grown, a cat is 5000) do it.
+
+[OBJECT:CREATURE]
+
+[SELECT_CREATURE:TROLL]
+  [PETVALUE:300]
+  [TRAINABLE_WAR]
+
+[SELECT_CREATURE:MANERA]
+  [PETVALUE:50]
+
+[SELECT_CREATURE:BLIND_CAVE_OGRE]
+  [TRAINABLE_WAR]
+
+[SELECT_CREATURE:BEAK_DOG]
+  [TRAINABLE]
+
+[SELECT_CREATURE:SPIDER_CAVE_GIANT]
+  [TRAINABLE]
+
+[SELECT_CREATURE:VORACIOUS_CAVE_CRAWLER]
+  [TRAINABLE_WAR]
+
+[SELECT_CREATURE:BUGBAT]
+  [HUNTS_VERMIN]

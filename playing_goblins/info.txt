@@ -1,0 +1,14 @@
+[ID:playing_goblins]
+[NUMERIC_VERSION:1]
+[DISPLAYED_VERSION:0.1.0]
+[EARLIEST_COMPATIBLE_NUMERIC_VERSION:1]
+[EARLIEST_COMPATIBLE_DISPLAYED_VERSION:0.1.0]
+[AUTHOR:grungeisdead]
+[NAME:Playing Goblins]
+[DESCRIPTION:Goblins rebuilt as a playable fort race. They eat, drink and age, never fall into strange moods, work bronze and iron but not steel, keep slaves without a second thought, and butcher and eat any creature, their enemies included. Needs DFHack for the butchery. Changes every goblin in the world.]
+
+The creature file cuts and redefines vanilla's goblin, so it must load after
+vanilla_creatures. Graphics are matched by creature ID, so loading before
+vanilla_creatures_graphics keeps the vanilla and AACO goblin graphics bound.
+[REQUIRES_ID_BEFORE_ME:vanilla_creatures]
+[REQUIRES_ID_AFTER_ME:vanilla_creatures_graphics]
