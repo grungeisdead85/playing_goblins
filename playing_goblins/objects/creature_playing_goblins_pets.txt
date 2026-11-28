@@ -25,7 +25,13 @@ Training (vanilla gives none of these any training)
   BEAK_DOG                 war and hunting: already rides and is a common
                            domestic animal
   SPIDER_CAVE_GIANT        war and hunting
-  VORACIOUS_CAVE_CRAWLER   war
+  VORACIOUS_CAVE_CRAWLER   war: 900000, fifteen times a goblin, far too big
+                           for vermin
+  MANERA                   war: goblin-sized (60000) goblin beast
+  BLIND_CAVE_BEAR          war: a 200000 predator and mount; vanilla's
+                           grizzly and polar bears are trainable already
+  (Sizes: vanilla grown BODY_SIZE. A goblin is 60000, a dog 30000, a cat
+  5000. Chosen 2026-11-28 after comparing every pet goblins can get.)
 
 2026-11-28: the training options appeared in play for these
 (troll and blind cave ogre included, though both carry CAN_LEARN).
@@ -39,7 +45,11 @@ COMMON_DOMESTIC_PET)
            FLIER, so it gets the fliers' token: HUNTS_VERMIN was tried
            first and no bugbat hunted. Being a cave animal, dwarven
            bugbats hunt vermin too. UNTESTED: that DF lets a creature this
-           size (10000 grown, a cat is 5000) do it.
+           size (10000 grown, a cat is 5000) do it. Seen 2026-11-28:
+           bugbats dart after vermin like cats.
+  CRUNDLE  HUNTS_VERMIN. A small cave carnivore (10000, PETVALUE 50) that
+           walks, so it gets the cat's token. A second vermin hunter for
+           worlds that offer no bugbats. Cave animal, so dwarves' too.
 
 [OBJECT:CREATURE]
 
@@ -49,6 +59,7 @@ COMMON_DOMESTIC_PET)
 
 [SELECT_CREATURE:MANERA]
   [PETVALUE:50]
+  [TRAINABLE_WAR]
 
 [SELECT_CREATURE:BLIND_CAVE_OGRE]
   [TRAINABLE_WAR]
@@ -64,3 +75,9 @@ COMMON_DOMESTIC_PET)
 
 [SELECT_CREATURE:BUGBAT]
   [DIVE_HUNTS_VERMIN]
+
+[SELECT_CREATURE:CRUNDLE]
+  [HUNTS_VERMIN]
+
+[SELECT_CREATURE:BLIND_CAVE_BEAR]
+  [TRAINABLE_WAR]
