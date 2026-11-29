@@ -112,6 +112,39 @@ local GONE_GRACE = 2
 -- eleventh), so a full shop is skipped rather than failed.
 local SHOP_JOB_CAP = 10
 
+-- ---- CORPSES THAT FAILED ----
+-- A corpse whose job ended without completing is left alone this long
+-- before it is tried again. SEEN 2026-11-29: corpses under water were
+-- posted every poll and every job failed with "could not find path",
+-- because canWalkBetween (a walkability group lookup) counted the tile
+-- as reachable. Whatever the reason a job fails (water, a door, a
+-- burrow), the corpse now waits a month instead of being re-posted
+-- every 100 ticks. A year is 403200 ticks, a month 33600.
+local RETRY_TICKS = 33600
+local TICKS_PER_YEAR = 403200
+
+-- Deep liquid. A corpse on a tile with this much water (flow_size, 0 to
+-- 7) or any magma is skipped before posting. NOT MEASURED: the depth DF
+-- refuses to path into; 4 is a guess. The retry wait above is the
+-- backstop if the guess is wrong either way.
+local DEEP = 4
+
+-- ---- JOBS THAT STALL ----
+-- A posted job still on its shop after this long is removed and its
+-- corpse sent to the retry wait. SEEN 2026-11-29: a job for an
+-- unreachable corpse did not end; it stayed on the shop, workers took
+-- it, failed "could not find path" and took it again, over and over. A
+-- job that never ends is never "gone", so the retry wait above never
+-- began, and the shop (one butcher job at a time) never got to the good
+-- corpse next to it. Two days is far longer than a real butchery takes:
+-- a day is 1200 ticks, and walking even 100 tiles takes a fraction of
+-- one.
+local JOB_TIMEOUT = 2400
+
+local function now_ticks()
+    return df.global.cur_year * TICKS_PER_YEAR + df.global.cur_year_tick
+end
+
 -- The three switches, in the order the overlay shows them.
 SWITCHES = { 'outsiders', 'livestock', 'own_dead' }
 
@@ -133,6 +166,7 @@ local function default_state()
         own_dead  = true,    -- our citizens and pets
         jobs = {},
         slaughter = {},      -- [job id] = {unit, race, shop, first_item, gone}
+        retry = {},          -- [corpse id] = tick (now_ticks) it may be tried again
         -- Running totals for the status line: the job notes above vanish
         -- once handled, so these are what show the engine did its work.
         freed = { butchered = 0, slaughtered = 0 },
@@ -151,6 +185,7 @@ local function load()
     utils.assign(state, dfhack.persistent.getSiteData(SITE_KEY, {}))
     state.jobs = state.jobs or {}
     state.slaughter = state.slaughter or {}
+    state.retry = state.retry or {}
     state.freed = state.freed or { butchered = 0, slaughtered = 0 }
 end
 
@@ -272,6 +307,15 @@ local function corpse_ok(it)
     end
     if f.in_building and not holder_is_butcher(it) then return false end
     if not it.corpse_flags.unbutchered then return false end
+    -- SKELETONS are skipped. SEEN 2026-11-29: the corpses that kept
+    -- failing were skeletons (a sturgeon's among them), lying in water;
+    -- a skeleton still reads as unbutchered and unrotten, but has nothing
+    -- left to butcher but bones. No corpse flag marks a skeleton (the
+    -- corpse_flags in df-structures have none), so DF's own description
+    -- is read: it names one "skeleton" or "mangled skeleton". English
+    -- text, which is all DF has.
+    local ok, desc = pcall(dfhack.items.getDescription, it, 0)
+    if ok and desc and desc:find('skeleton', 1, true) then return false end
     if dfhack.units.casteFlagSet(it.race, it.caste,
             df.caste_raw_flags.NOT_BUTCHERABLE) then
         return false
@@ -304,13 +348,21 @@ end
 local function pick_corpse(shop, taken)
     local sp = shop_pos(shop)
     local best, best_d, best_unit, best_release
+    local now = now_ticks()
     for _, it in ipairs(df.global.world.items.other.CORPSE) do
-        if not taken[it.id] and corpse_ok(it) then
+        local wait = state.retry[tostring(it.id)]
+        if not taken[it.id] and not (wait and wait > now) and corpse_ok(it) then
             local unit = df.unit.find(it.unit_id)
             local switch, release = classify(unit)
             if acts(switch) then
                 local x, y, z = dfhack.items.getPosition(it)
+                local deep = false
                 if x then
+                    local des = dfhack.maps.getTileFlags(x, y, z)
+                    deep = des ~= nil and (des.flow_size >= DEEP
+                        or (des.flow_size > 0 and des.liquid_type == df.tile_liquid.Magma))
+                end
+                if x and not deep then
                     local ip = xyz2pos(x, y, z)
                     if dfhack.maps.canWalkBetween(ip, sp) then
                         local d = (x - sp.x)^2 + (y - sp.y)^2 + ((z - sp.z) * 3)^2
@@ -369,6 +421,7 @@ local function post(it, shop, unit, release)
         unit = unit and unit.id or -1,
         first_item = df.global.item_next_id,
         gone = 0,
+        posted = now_ticks(),   -- for JOB_TIMEOUT
     }
     -- Our own dead: make the unit stop counting as ours, and remember what
     -- it was so either ending can put it back.
@@ -527,10 +580,10 @@ local function poll()
     -- Every job we post sits on a butcher shop, so the shops' job lists are
     -- the whole set of live ones.
     -- Slaughter jobs are noted here the first time they are seen.
-    local live = {}
+    local live = {}   -- job id -> the job, for every job on a butcher shop
     for _, b in ipairs(shops) do
         for _, j in ipairs(b.jobs) do
-            live[j.id] = true
+            live[j.id] = j
             local key = tostring(j.id)
             if j.job_type == df.job_type.SlaughterAnimal and not state.slaughter[key] then
                 local u = slaughteree_of(j)
@@ -561,15 +614,37 @@ local function poll()
             changed = true
         end
     end
+    local now_t = now_ticks()
     for key, rec in pairs(state.jobs) do
-        if live[tonumber(key)] then
+        local job = live[tonumber(key)]
+        if job then
             rec.gone = 0
+            -- a record from before JOB_TIMEOUT existed starts its clock now
+            rec.posted = rec.posted or now_t
+            if now_t - rec.posted > JOB_TIMEOUT then
+                -- stalled: take the job off the shop and rest the corpse
+                pcall(dfhack.job.removeJob, job)
+                restore(rec)
+                state.retry[tostring(rec.corpse)] = now_t + RETRY_TICKS
+                state.jobs[key] = nil
+                changed = true
+            end
         else
             rec.gone = (rec.gone or 0) + 1
             if rec.gone >= GONE_GRACE then
                 restore(rec)
+                -- failed: let this corpse rest before trying it again
+                state.retry[tostring(rec.corpse)] = now_ticks() + RETRY_TICKS
                 state.jobs[key] = nil
             end
+            changed = true
+        end
+    end
+    -- Waits that have run out are dropped, so the table stays small.
+    local now = now_ticks()
+    for id, until_tick in pairs(state.retry) do
+        if until_tick <= now then
+            state.retry[id] = nil
             changed = true
         end
     end
