@@ -13,4 +13,15 @@ vanilla_creatures_graphics keeps the vanilla and AACO goblin graphics bound.
 [REQUIRES_ID_BEFORE_ME:vanilla_creatures]
 [REQUIRES_ID_AFTER_ME:vanilla_creatures_graphics]
 
+[STEAM_TAG:mod]
+[STEAM_TAG:dfhack]
+[STEAM_TAG:goblin]
+[STEAM_TAG:butcher]
+[STEAM_TAG:carnivore]
+[STEAM_TAG:cannibal]
+[STEAM_TAG:creature]
+[STEAM_TAG:entity]
+[STEAM_TAG:playable]
+[STEAM_TAG:civilization]
+
 [STEAM_FILE_ID:3847420169]
