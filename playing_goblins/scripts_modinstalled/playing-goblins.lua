@@ -48,6 +48,7 @@ local HOOK = 'playing_goblins_switchboard'
 local active = false
 local butchery = nil
 local diet = nil
+local slavery = nil
 
 local function mod_active_here()
     local ok, list = pcall(scriptmanager.get_active_mods)
@@ -66,13 +67,18 @@ local function start()
     local ok, err = pcall(function()
         butchery = reqscript('internal/playing_goblins/butchery')
         diet = reqscript('internal/playing_goblins/diet')
+        slavery = reqscript('internal/playing_goblins/slavery')
         butchery.start()
         diet.start()
+        slavery.start()
     end)
     if ok then
         active = true
     else
-        butchery, diet = nil, nil
+        if butchery then pcall(butchery.stop) end
+        if diet then pcall(diet.stop) end
+        if slavery then pcall(slavery.stop) end
+        butchery, diet, slavery = nil, nil, nil
         dfhack.printerr('playing_goblins: could not start: ' .. tostring(err))
     end
 end
@@ -82,7 +88,8 @@ local function stop()
     active = false
     if butchery then pcall(butchery.stop) end
     if diet then pcall(diet.stop) end
-    butchery, diet = nil, nil
+    if slavery then pcall(slavery.stop) end
+    butchery, diet, slavery = nil, nil, nil
 end
 
 dfhack.onStateChange[HOOK] = function(sc)
@@ -137,6 +144,54 @@ local SWITCHES = {
                   { label = 'Omnivorous', value = false, pen = COLOR_GREEN } },
       get = function() return diet.is_carnivore() end,
       set = function(on) diet.set_carnivore(on) end },
+    { id = 'capture_downed', key = 'CUSTOM_CTRL_S', label = 'Snatch incapacitated sapients',
+      goblin_only = true,
+      get = function() return slavery.get_capture_downed() end,
+      set = function(on) slavery.set_capture_downed(on) end },
+    { id = 'capture_downed_beasts', key = 'CUSTOM_CTRL_A', label = 'Snatch incapacitated beasts',
+      goblin_only = true,
+      get = function() return slavery.get_capture_downed_beasts() end,
+      set = function(on) slavery.set_capture_downed_beasts(on) end },
+    { id = 'slaves_snatch', key = 'CUSTOM_CTRL_V', label = 'Slaves can snatch captives',
+      goblin_only = true,
+      get = function() return slavery.get_slaves_snatch() end,
+      set = function(on) slavery.set_slaves_snatch(on) end },
+    { id = 'beasts_snatch', key = 'CUSTOM_CTRL_B', label = 'Labor beasts can snatch captives',
+      goblin_only = true,
+      get = function() return slavery.get_beasts_snatch() end,
+      set = function(on) slavery.set_beasts_snatch(on) end },
+    { id = 'war_uniform', label = 'War slave uniform:',
+      goblin_only = true,
+      dynamic_options = function()
+          local opts = {
+              { label = 'Default', value = -1, pen = COLOR_GREY },
+              { label = 'Unarmed', value = -2, pen = COLOR_BROWN },
+          }
+          if slavery and slavery.list_uniform_options then
+              for _, uo in ipairs(slavery.list_uniform_options()) do
+                  opts[#opts + 1] = { label = uo.name, value = uo.id, pen = COLOR_YELLOW }
+              end
+          end
+          return opts
+      end,
+      get = function() return slavery.get_role_uniform('war') end,
+      set = function(v) slavery.set_role_uniform('war', v) end },
+    { id = 'hunter_uniform', label = 'Hunter slave uniform:',
+      goblin_only = true,
+      dynamic_options = function()
+          local opts = {
+              { label = 'Default', value = -1, pen = COLOR_GREY },
+              { label = 'Unarmed', value = -2, pen = COLOR_BROWN },
+          }
+          if slavery and slavery.list_uniform_options then
+              for _, uo in ipairs(slavery.list_uniform_options()) do
+                  opts[#opts + 1] = { label = uo.name, value = uo.id, pen = COLOR_YELLOW }
+              end
+          end
+          return opts
+      end,
+      get = function() return slavery.get_role_uniform('hunter') end,
+      set = function(v) slavery.set_role_uniform('hunter', v) end },
 }
 
 GoblinSwitches = defclass(GoblinSwitches, overlay.OverlayWidget)
@@ -146,9 +201,8 @@ GoblinSwitches.ATTRS{
     default_enabled = true,
     viewscreens = 'dwarfmode/Info/LABOR/STANDING_ORDERS/AUTOMATED_WORKSHOPS',
     frame = { w = 46, h = #SWITCHES + 1 },
-    -- '1' was the three-row butchery panel; a new version resets its frame
-    version = '2',
-    visible = function() return active and butchery ~= nil and diet ~= nil end,
+    version = '6',
+    visible = function() return active and butchery ~= nil and diet ~= nil and slavery ~= nil end,
 }
 
 function GoblinSwitches:init()
@@ -156,16 +210,17 @@ function GoblinSwitches:init()
         widgets.Label{ frame = { t = 0, l = 0 }, text = 'playing_goblins:' },
     }
     for i, sw in ipairs(SWITCHES) do
-        -- A row with options is a CycleHotkeyLabel (its own labels); the
+        -- A row with options or dynamic_options is a CycleHotkeyLabel; the
         -- rest are On/Off ToggleHotkeyLabels. Both share setOption and
         -- getOptionValue, so render treats them alike.
-        local class = sw.options and widgets.CycleHotkeyLabel or widgets.ToggleHotkeyLabel
+        local opts = sw.options or (sw.dynamic_options and sw.dynamic_options()) or nil
+        local class = opts and widgets.CycleHotkeyLabel or widgets.ToggleHotkeyLabel
         views[#views + 1] = class{
             view_id = sw.id,
             frame = { t = i, l = 0 },
             key = sw.key,
             label = sw.label,
-            options = sw.options,
+            options = opts,
             visible = function()
                 return not sw.goblin_only or (butchery ~= nil and butchery.is_goblin_fort())
             end,
@@ -177,11 +232,36 @@ function GoblinSwitches:init()
     self:addviews(views)
 end
 
+local function refresh_cycle_options(w, opts)
+    if not w or not opts or #opts == 0 then return end
+    local cur_opts = w.options or {}
+    local same = (#cur_opts == #opts)
+    if same then
+        for i = 1, #opts do
+            if cur_opts[i].value ~= opts[i].value or cur_opts[i].label ~= opts[i].label then
+                same = false; break
+            end
+        end
+    end
+    if not same then
+        local cur_val = w:getOptionValue()
+        local has_cur = false
+        for i = 1, #opts do
+            if opts[i].value == cur_val then has_cur = true; break end
+        end
+        w.options = opts
+        w:setOption(has_cur and cur_val or opts[1].value, false)
+    end
+end
+
 -- Keep each switch showing the saved value without firing on_change.
 function GoblinSwitches:render(dc)
-    if active and butchery and diet then
+    if active and butchery and diet and slavery then
         for _, sw in ipairs(SWITCHES) do
             local w = self.subviews[sw.id]
+            if sw.dynamic_options and w then
+                refresh_cycle_options(w, sw.dynamic_options())
+            end
             local want = sw.get()
             if w and w:getOptionValue() ~= want then w:setOption(want, false) end
         end
@@ -204,39 +284,49 @@ end
 
 -- Captive marks are a goblin fort feature.
 local function engine_ready()
-    return active and butchery ~= nil and butchery.is_goblin_fort()
+    return active and butchery ~= nil and slavery ~= nil and butchery.is_goblin_fort()
 end
+
+-- Hide unit-sheet overlays when a modal (e.g. Squad kill-order UnitSelector
+-- or the full-screen Info screen) is open over a unit sheet.
+local function unit_sheet_clear()
+    return not dfhack.gui.matchFocusString('dwarfmode/UnitSelector')
+        and not dfhack.gui.matchFocusString('dwarfmode/Info')
+end
+
+local YES_NO_RED = {
+    { label = 'No',  value = false, pen = COLOR_GREY },
+    { label = 'Yes', value = true,  pen = COLOR_LIGHTRED },
+}
+local YES_NO_YELLOW = {
+    { label = 'No',  value = false, pen = COLOR_GREY },
+    { label = 'Yes', value = true,  pen = COLOR_YELLOW },
+}
 
 CaptiveMark = defclass(CaptiveMark, overlay.OverlayWidget)
 CaptiveMark.ATTRS{
     desc = 'Slaughter mark for a caged captive, on its unit sheet.',
-    -- In the sheet's header, on the "(Caged)" line, just right of that
-    -- word: where the eye already goes on a captive, and the same row on
-    -- every tab. (Version 1 sat inside the thoughts box, version 2 on the
-    -- bottom border, too easy to miss.) Placed from a 1920x1080 screenshot
-    -- (192 x 67 cells of 10 x 16 pixels, the grid Ancestry's sheet link was
-    -- placed on): "(Caged)" is row 9 (0-based), columns 109 to 116; the
-    -- sheet's icon buttons start at column 141. The label starts at column
-    -- 119 and is 21 wide, so its right edge is column 139:
-    -- x = -(192 - 139) = -53; row 9 is the 10th from the top: y = 10.
-    -- Other resolutions may need gui/overlay.
-    default_pos = { x = -53, y = 10 },
+    -- In the blank rows below the yellow activity line, above the sheet tabs.
+    -- Matches SlaveUnitAction (x = -52, w = 32) so both left edges sit flush.
+    default_pos = { x = -52, y = 11 },
     default_enabled = true,
     viewscreens = 'dwarfmode/ViewSheets/UNIT',
-    frame = { w = 21, h = 1 },
-    version = '3',
+    frame = { w = 32, h = 1 },
+    version = '7',
     visible = function()
-        return engine_ready() and butchery.is_captive(dfhack.gui.getSelectedUnit(true))
+        return engine_ready() and unit_sheet_clear()
+            and butchery.is_captive(dfhack.gui.getSelectedUnit(true))
     end,
 }
 
 function CaptiveMark:init()
     self:addviews{
-        widgets.ToggleHotkeyLabel{
+        widgets.CycleHotkeyLabel{
             view_id = 'mark',
             frame = { t = 0, l = 0 },
             key = 'CUSTOM_CTRL_K',
-            label = 'Slaughter',   -- short: it sits on a border
+            label = 'Slaughter:',
+            options = YES_NO_RED,
             initial_option = false,
             on_change = function(on)
                 local u = dfhack.gui.getSelectedUnit(true)
@@ -256,6 +346,255 @@ function CaptiveMark:render(dc)
     CaptiveMark.super.render(self, dc)
 end
 
+SlaveUnitAction = defclass(SlaveUnitAction, overlay.OverlayWidget)
+SlaveUnitAction.ATTRS{
+    desc = 'Enslave, free, or snatch action on a creature\'s unit sheet.',
+    -- Directly below CaptiveMark on 1920x1080; left edge clears portrait.
+    default_pos = { x = -52, y = 12 },
+    default_enabled = true,
+    viewscreens = 'dwarfmode/ViewSheets/UNIT',
+    frame = { w = 32, h = 2 },
+    version = '6',
+    visible = function()
+        if not engine_ready() or not unit_sheet_clear() then return false end
+        local u = dfhack.gui.getSelectedUnit(true)
+        return u ~= nil and (slavery.can_enslave(u) or slavery.is_breaking(u)
+            or slavery.is_slave(u) or slavery.can_snatch(u))
+    end,
+}
+
+function SlaveUnitAction:init()
+    self:addviews{
+        widgets.HotkeyLabel{
+            view_id = 'enslave',
+            frame = { t = 0, l = 0 },
+            key = 'CUSTOM_CTRL_E',
+            label = 'Enslave',
+            auto_width = true,
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == nil
+            end,
+            on_activate = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                if engine_ready() and u then slavery.enslave(u) end
+            end,
+        },
+        widgets.HotkeyLabel{
+            view_id = 'breaking',
+            frame = { t = 0, l = 0 },
+            key = 'CUSTOM_CTRL_E',
+            label = 'Cancel break-in',
+            auto_width = true,
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.is_breaking(u)
+            end,
+            on_activate = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                if engine_ready() and u then slavery.cancel_breaking(u) end
+            end,
+        },
+        widgets.Label{
+            view_id = 'breaking_prog',
+            frame = { t = 0, l = 24 },
+            text = {{ text = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                if not (engine_ready() and u) then return '' end
+                local done, need = slavery.get_breaking_progress(u)
+                return done and ('(%d/%d)'):format(done, need) or ''
+            end, pen = COLOR_YELLOW }},
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.is_breaking(u)
+            end,
+        },
+        widgets.Label{
+            view_id = 'enslave_nomaster',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(no slave master)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'no_slave_master'
+            end,
+        },
+        widgets.Label{
+            view_id = 'enslave_nodung',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(no dungeon)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'no_dungeon'
+            end,
+        },
+        widgets.Label{
+            view_id = 'enslave_notrain',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(no training zone)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'no_training_zone'
+            end,
+        },
+        widgets.HotkeyLabel{
+            view_id = 'free',
+            frame = { t = 0, l = 0 },
+            key = 'CUSTOM_CTRL_U',
+            label = 'Free slave',
+            auto_width = true,
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.is_slave(u)
+            end,
+            on_activate = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                if engine_ready() and u then slavery.free(u) end
+            end,
+        },
+        widgets.Label{
+            view_id = 'downed_wait',
+            frame = { t = 0, l = 0 },
+            text = {{ text = 'Incapacitated (awaiting haul)', pen = COLOR_YELLOW }},
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) == 'hauling'
+                    and not slavery.is_being_hauled(u)
+            end,
+        },
+        widgets.Label{
+            view_id = 'captured',
+            frame = { t = 0, l = 0 },
+            text = {{ text = 'Hauling to dungeon', pen = COLOR_YELLOW }},
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) == 'hauling'
+                    and slavery.is_being_hauled(u)
+            end,
+        },
+        widgets.CycleHotkeyLabel{
+            view_id = 'snatch',
+            frame = { t = 0, l = 0 },
+            key = 'CUSTOM_CTRL_N',
+            label = 'Snatch prisoner:',
+            options = YES_NO_YELLOW,
+            initial_option = false,
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) ~= 'hauling'
+                    and slavery.snatch_block_reason(u) == nil
+            end,
+            on_change = function(on)
+                local u = dfhack.gui.getSelectedUnit(true)
+                if engine_ready() and u then slavery.set_snatch(u, on) end
+            end,
+        },
+        widgets.Label{
+            view_id = 'snatch_nomaster',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Snatch ', pen = COLOR_DARKGREY },
+                { text = '(no slave master)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) ~= 'hauling'
+                    and slavery.snatch_block_reason(u) == 'no_slave_master'
+            end,
+        },
+        widgets.Label{
+            view_id = 'snatch_nodung',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Snatch prisoner ', pen = COLOR_DARKGREY },
+                { text = '(no dungeon)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) ~= 'hauling'
+                    and slavery.snatch_block_reason(u) == 'no_dungeon'
+            end,
+        },
+        widgets.Label{
+            view_id = 'snatch_hostile',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Snatch prisoner ', pen = COLOR_DARKGREY },
+                { text = '(hostile)', pen = COLOR_LIGHTRED },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) ~= 'hauling'
+                    and slavery.snatch_block_reason(u) == 'hostile'
+            end,
+        },
+        widgets.Label{
+            view_id = 'snatch_nocage',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Snatch prisoner ', pen = COLOR_DARKGREY },
+                { text = '(no cage)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) ~= 'hauling'
+                    and slavery.snatch_block_reason(u) == 'no_cage'
+            end,
+        },
+        widgets.Label{
+            view_id = 'snatch_unreachable',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Snatch prisoner ', pen = COLOR_DARKGREY },
+                { text = '(unreachable)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) ~= 'hauling'
+                    and slavery.snatch_block_reason(u) == 'unreachable'
+            end,
+        },
+    }
+end
+
+function SlaveUnitAction:render(dc)
+    local u = dfhack.gui.getSelectedUnit(true)
+    local w = self.subviews.snatch
+    if u and w and slavery then
+        local want = slavery.get_snatch(u)
+        if w:getOptionValue() ~= want then w:setOption(want, false) end
+    end
+    local fw = self.subviews.free
+    if u and fw and slavery then
+        local want_t = (slavery.is_slave(u) and slavery.can_snatch(u)) and 1 or 0
+        if fw.frame.t ~= want_t then
+            fw.frame.t = want_t
+            self:updateLayout()
+        end
+    end
+    SlaveUnitAction.super.render(self, dc)
+end
+
 -- ---- CAGES ----
 -- Registered on every sheet (focus paths match by prefix at a "/"), then
 -- shown only when the sheet is for a cage holding a captive. Chains are not
@@ -270,8 +609,8 @@ end
 --                   space under that is empty, so the panel goes there
 -- Both share one class (CaptiveList) that differs only in where it sits
 -- and how it finds its captives.
-local LIST_ROWS = 8   -- a cage rarely holds more; extra captives are not listed
-local NAME_WIDTH = 36 -- room for a name before the On/Off value
+local LIST_ROWS = 4   -- two rows per captive (name, then Slaughter/Enslave): 9 rows total
+local NAME_WIDTH = 44 -- full row for the captive's name
 
 -- A captive's name for a row: the name as DF shows it (false identities
 -- included), nickname kept, profession left off; getReadableName added the
@@ -306,25 +645,68 @@ CaptiveList = defclass(CaptiveList, overlay.OverlayWidget)
 CaptiveList.ATTRS{
     default_enabled = true,
     viewscreens = 'dwarfmode/ViewSheets',
-    frame = { w = 46, h = LIST_ROWS + 1 },
+    frame = { w = 46, h = LIST_ROWS * 2 + 1 },
     find = DEFAULT_NIL,   -- each panel sets the function that lists captives
 }
 
 function CaptiveList:init()
     -- captives is refreshed every frame in render; the rows read it.
     self.captives = {}
+    self.page = 1
+    self.total = 0
+    self.last_sel_id = nil
     local views = {
-        widgets.Label{ frame = { t = 0, l = 0 }, text = 'Slaughter captives (click):' },
+        widgets.Label{ frame = { t = 0, l = 0 }, text = 'Captives in cage:' },
+        widgets.Label{
+            view_id = 'page_info',
+            frame = { t = 0, l = 18 },
+            text = {{ text = function()
+                if self.total <= LIST_ROWS then return '' end
+                local s = (self.page - 1) * LIST_ROWS + 1
+                local e = math.min(self.total, s + LIST_ROWS - 1)
+                return ('(%d-%d/%d)'):format(s, e, self.total)
+            end, pen = COLOR_GREY }},
+            visible = function() return self.total > LIST_ROWS end,
+        },
+        widgets.HotkeyLabel{
+            view_id = 'prev_page',
+            frame = { t = 0, l = 32 },
+            label = 'Prev',
+            auto_width = true,
+            visible = function() return self.total > LIST_ROWS end,
+            on_activate = function()
+                if self.page > 1 then self.page = self.page - 1 end
+            end,
+        },
+        widgets.HotkeyLabel{
+            view_id = 'next_page',
+            frame = { t = 0, l = 39 },
+            label = 'Next',
+            auto_width = true,
+            visible = function() return self.total > LIST_ROWS end,
+            on_activate = function()
+                local max_p = math.max(1, math.ceil(self.total / LIST_ROWS))
+                if self.page < max_p then self.page = self.page + 1 end
+            end,
+        },
     }
     for i = 1, LIST_ROWS do
-        views[#views + 1] = widgets.ToggleHotkeyLabel{
-            view_id = 'row' .. i,
-            frame = { t = i, l = 0 },
-            label = function()
+        local name_row = (i - 1) * 2 + 1
+        local act_row  = name_row + 1
+        views[#views + 1] = widgets.Label{
+            view_id = 'name' .. i,
+            frame = { t = name_row, l = 0, w = NAME_WIDTH },
+            text = {{ text = function()
                 local u = self.captives[i]
                 return u and row_name(u) or ''
-            end,
-            label_width = NAME_WIDTH,
+            end, pen = COLOR_LIGHTCYAN }},
+            visible = function() return self.captives[i] ~= nil end,
+        }
+        views[#views + 1] = widgets.CycleHotkeyLabel{
+            view_id = 'row' .. i,
+            frame = { t = act_row, l = 2, w = 16 },
+            label = 'Slaughter:',
+            options = YES_NO_RED,
             initial_option = false,
             visible = function() return self.captives[i] ~= nil end,
             on_change = function(on)
@@ -332,12 +714,109 @@ function CaptiveList:init()
                 if engine_ready() and u then butchery.set_mark(u, on) end
             end,
         }
+        views[#views + 1] = widgets.HotkeyLabel{
+            view_id = 'enslave' .. i,
+            frame = { t = act_row, l = 19 },
+            label = 'Enslave',
+            auto_width = true,
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == nil
+            end,
+            on_activate = function()
+                local u = self.captives[i]
+                if engine_ready() and u then slavery.enslave(u) end
+            end,
+        }
+        views[#views + 1] = widgets.Label{
+            view_id = 'enslave_nomaster' .. i,
+            frame = { t = act_row, l = 19 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(no slave master)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'no_slave_master'
+            end,
+        }
+        views[#views + 1] = widgets.Label{
+            view_id = 'enslave_nodung' .. i,
+            frame = { t = act_row, l = 19 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(no dungeon)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'no_dungeon'
+            end,
+        }
+        views[#views + 1] = widgets.Label{
+            view_id = 'enslave_notrain' .. i,
+            frame = { t = act_row, l = 19 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(no training zone)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'no_training_zone'
+            end,
+        }
+        views[#views + 1] = widgets.HotkeyLabel{
+            view_id = 'breaking' .. i,
+            frame = { t = act_row, l = 19 },
+            label = 'Cancel break-in',
+            auto_width = true,
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.is_breaking(u)
+            end,
+            on_activate = function()
+                local u = self.captives[i]
+                if engine_ready() and u then slavery.cancel_breaking(u) end
+            end,
+        }
+        views[#views + 1] = widgets.Label{
+            view_id = 'breaking_prog' .. i,
+            frame = { t = act_row, l = 35 },
+            text = {{ text = function()
+                local u = self.captives[i]
+                if not (u and slavery) then return '' end
+                local done, need = slavery.get_breaking_progress(u)
+                return done and ('(%d/%d)'):format(done, need) or ''
+            end, pen = COLOR_YELLOW }},
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.is_breaking(u)
+            end,
+        }
     end
     self:addviews(views)
 end
 
 function CaptiveList:render(dc)
-    self.captives = self.find() or {}
+    local sel = dfhack.gui.getSelectedBuilding(true) or dfhack.gui.getSelectedItem(true)
+    local sid = sel and sel.id or -1
+    if sid ~= self.last_sel_id then
+        self.last_sel_id = sid
+        self.page = 1
+    end
+    local all = self.find() or {}
+    self.total = #all
+    local max_p = math.max(1, math.ceil(self.total / LIST_ROWS))
+    if self.page > max_p then self.page = max_p end
+    local slice = {}
+    local start_i = (self.page - 1) * LIST_ROWS + 1
+    for i = 1, LIST_ROWS do
+        slice[i] = all[start_i + i - 1]
+    end
+    self.captives = slice
     for i = 1, LIST_ROWS do
         local u, w = self.captives[i], self.subviews['row' .. i]
         if u and w then
@@ -350,12 +829,12 @@ end
 
 LooseCageMarks = defclass(LooseCageMarks, CaptiveList)
 LooseCageMarks.ATTRS{
-    desc = 'Slaughter marks for the captives in a cage item, on its sheet.',
+    desc = 'Slaughter and enslave controls for captives in a cage item.',
     -- The text starts at column 96 and the description ends on row 11
     -- (0-based): start on row 13. 46 wide, right edge column 141:
     -- x = -(192 - 141) = -51; row 13 is the 14th from the top: y = 14.
     default_pos = { x = -51, y = 14 },
-    version = '1',
+    version = '2',
     find = loose_cage_captives,
     visible = function()
         if not engine_ready() then return false end
@@ -366,12 +845,12 @@ LooseCageMarks.ATTRS{
 
 BuiltMarks = defclass(BuiltMarks, CaptiveList)
 BuiltMarks.ATTRS{
-    desc = 'Slaughter marks for the captives in a built cage, on its sheet.',
+    desc = 'Slaughter and enslave controls for captives in a built cage.',
     -- Under the item row of the sheet's lower half (row 43, 0-based), with
     -- two blank rows: start on row 46, the 47th from the top: y = 47.
     -- Same columns as the loose cage panel: x = -51.
     default_pos = { x = -51, y = 47 },
-    version = '1',
+    version = '2',
     find = built_captives,
     visible = function()
         if not engine_ready() then return false end
@@ -383,11 +862,83 @@ BuiltMarks.ATTRS{
 OVERLAY_WIDGETS = {
     switches = GoblinSwitches,
     captive = CaptiveMark,
+    slaveaction = SlaveUnitAction,
     -- 'cage' was the one panel for all cages; renamed so its stored
     -- position is not reused for either new panel
     cagelist = LooseCageMarks,
     builtlist = BuiltMarks,
 }
+
+local function is_combat_slave_unit(u)
+    if not u or not slavery or not slavery.is_slave(u) then return false end
+    return u.profession == df.profession.TRAINED_WAR
+        or u.profession == df.profession.TRAINED_HUNTER
+end
+
+SlaveUniform = defclass(SlaveUniform, overlay.OverlayWidget)
+SlaveUniform.ATTRS{
+    desc = 'Uniform selector for a combat slave on its unit sheet.',
+    default_pos = { x = -52, y = 11 },
+    default_enabled = true,
+    viewscreens = 'dwarfmode/ViewSheets/UNIT',
+    frame = { w = 36, h = 1 },
+    version = '2',
+    visible = function()
+        local u = dfhack.gui.getSelectedUnit(true)
+        return engine_ready() and unit_sheet_clear()
+            and u ~= nil and not u.flags1.caged
+            and is_combat_slave_unit(u)
+    end,
+}
+
+function SlaveUniform:init()
+    local opts = {
+        { label = 'Role Default', value = -999, pen = COLOR_GREY },
+        { label = 'Unarmed',      value = -2,   pen = COLOR_BROWN },
+    }
+    self:addviews{
+        widgets.CycleHotkeyLabel{
+            view_id = 'unif',
+            frame = { t = 0, l = 0 },
+            key = 'CUSTOM_CTRL_G',
+            label = 'Uniform:',
+            options = opts,
+            initial_option = -999,
+            on_change = function(val)
+                local u = dfhack.gui.getSelectedUnit(true)
+                if engine_ready() and is_combat_slave_unit(u) then
+                    slavery.set_slave_uniform_override(u, val == -999 and nil or val)
+                end
+            end,
+        },
+    }
+end
+
+function SlaveUniform:render(dc)
+    local u = dfhack.gui.getSelectedUnit(true)
+    local w = self.subviews.unif
+    if u and w and slavery and slavery.list_uniform_options then
+        local built = {
+            { label = 'Role Default', value = -999, pen = COLOR_GREY },
+            { label = 'Unarmed',      value = -2,   pen = COLOR_BROWN },
+        }
+        for _, uo in ipairs(slavery.list_uniform_options()) do
+            built[#built + 1] = { label = uo.name, value = uo.id, pen = COLOR_YELLOW }
+        end
+        refresh_cycle_options(w, built)
+        local ov = slavery.get_slave_uniform_override(u)
+        local want = (ov == nil) and -999 or ov
+        local has_want = false
+        for i = 1, #built do
+            if built[i].value == want then has_want = true; break end
+        end
+        if not has_want then want = -999 end
+        if w:getOptionValue() ~= want then w:setOption(want, false) end
+    end
+    SlaveUniform.super.render(self, dc)
+end
+
+OVERLAY_WIDGETS.slaveuniform = SlaveUniform
 
 -- ==========================================
 -- COMMAND
@@ -398,5 +949,27 @@ if not active then
     print('playing_goblins is not running in this world.')
     return
 end
+
+local cmd = select(1, ...)
+if cmd == 'enslave' or cmd == 'free' or cmd == 'snatch' then
+    local u = dfhack.gui.getSelectedUnit(true)
+    if not u and cmd == 'enslave' then
+        local list = built_captives() or loose_cage_captives()
+        u = list and list[1]
+    end
+    if not u then qerror('Select a unit (or cage) first.') end
+    local ok, err
+    if cmd == 'enslave' then
+        ok, err = slavery.enslave(u)
+    elseif cmd == 'free' then
+        ok, err = slavery.free(u)
+    else
+        ok, err = slavery.set_snatch(u, not slavery.get_snatch(u))
+    end
+    if not ok then qerror(err or 'failed') end
+    return
+end
+
 print('playing_goblins butchery: ' .. butchery.status())
 print('playing_goblins diet: ' .. (diet.is_carnivore() and 'carnivore' or 'omnivore'))
+print('playing_goblins slavery: ' .. slavery.status())

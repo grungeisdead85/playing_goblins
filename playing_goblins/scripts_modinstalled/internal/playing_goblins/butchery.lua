@@ -526,10 +526,20 @@ local function slaughter_done(job, rec)
         local u = slaughteree_of(job)
         local shop = dfhack.buildings.findAtTile(job.pos)
         if not u or not shop then return end
-        rec = { unit = u.id, race = u.race, shop = shop.id, first_item = 0 }
+        rec = { unit = u.id, race = u.race, shop = shop.id, first_item = 0,
+            was_ours = (u.civ_id == df.global.plotinfo.civ_id) }
     end
     local shop = df.building.find(rec.shop)
     if not shop then return end
+    if goblin_fort then
+        local su = df.unit.find(rec.unit)
+        if su and dfhack.units.casteFlagSet(su.race, su.caste, df.caste_raw_flags.CAN_LEARN) then
+            local ok, sl = pcall(reqscript, 'internal/playing_goblins/slavery')
+            if ok and sl and sl.on_slaughter then
+                pcall(sl.on_slaughter, su, shop, rec.was_ours)
+            end
+        end
+    end
     local n = unflag_products(shop, rec)
     if n == 0 then return end
     state.freed.slaughtered = (state.freed.slaughtered or 0) + 1
@@ -589,7 +599,8 @@ local function poll()
                 local u = slaughteree_of(j)
                 if u then
                     state.slaughter[key] = { unit = u.id, race = u.race, shop = b.id,
-                        first_item = df.global.item_next_id }
+                        first_item = df.global.item_next_id,
+                        was_ours = (u.civ_id == df.global.plotinfo.civ_id) }
                     changed = true
                 end
             end
