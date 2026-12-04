@@ -37,6 +37,13 @@
 --      to slave mothers are registered as permanent Domesticated slaves.
 --      Note: DF pauses TrainWarAnimal/TrainHuntingAnimal while a slave has
 --      health.flags.should_not_move (verified 2026-12-01).
+--      Hospital reversion (seen 2026-12-02 in pg_wt_watch.log): Tura (U7494)
+--      had her RevertWildTimer run out at 100:222527 while laid up in the
+--      hospital, reverted to WildUntamed, lost her training_assignments entry
+--      (and her train_war flag with it) and had to be broken in again.
+--      Trainers cannot reach a slave in bed, so hold_revert_timer_in_bed()
+--      keeps at least 3 days on the timer while she is laid up (poll() and
+--      at load).
 --      Exotic beasts (verified 2026-12-02 on U7293 CENOZOIC_KELENKEN): wild
 --      caged PET_EXOTIC creatures with PET=false are hidden from all Creatures
 --      lists until enemy.caste_flags.PET = true is set. With a Slave Master
@@ -138,6 +145,14 @@
 --      branch adds it, with its history event, once the slave is grown.
 --      reapply_slaves() takes the link off juvenile slaves made by older
 --      versions and has DF redraw them once.
+--      Growing up: DF's growth only asks for a portrait redraw (flags4 bit
+--      14), so the map sprite and list icon keep the baby or child body
+--      until something else refreshes them. Vanilla does this to every
+--      creature that grows up (DF bug 12597, open since 50.11); measured
+--      2026-12-03, a slave needed a manual redraw at both steps.
+--      growth.redraw() has poll() ask DF for one redraw whenever a slave or
+--      a captive being broken in changes stage (baby, child, grown), and
+--      growth.scan_cages() does the same for anyone else in a cage (header 9).
 --      DF's Creatures screen draws its War / Hunting icons only when the
 --      CREATURE RAW has TRAINABLE_WAR / TRAINABLE_HUNTING, PetOwner == -1 and
 --      the unit is not already trained, a child or a baby (0x140379B60); the
@@ -147,6 +162,64 @@
 --      Other readers of the raw TRAINABLE bits: migrant / visitor and invasion
 --      arrival, world generation, adventure start, and one interaction that
 --      raises a creature as a war animal.
+--
+--   8. ADOPTION (read from Dwarf Fortress.exe 53.17, PG_Disassembly section 7):
+--      DF's own citizen adoption, step for step. Every tick each citizen who
+--      is ours, intelligent (CAN_LEARN), not following anyone, not a fresh
+--      Migrant, not undead, not in a strange mood, not in a military
+--      profession and not caged rolls 1789570 in 2^31 - 1, about 1 in 1200
+--      (0x140DDDDCF). On a hit (0x14138EF30) the citizen's owned pets (pet
+--      items plus living units with PetOwner = citizen) must be under DF's
+--      cap: 4, or 4 + (30001 - best precedence) / 2250 for a position holder
+--      in the fort's civ or site government. Candidates are fort-tame,
+--      living, unowned, flagged for adoption, profession STANDARD, CHILD or
+--      BABY (never TRAINED_WAR or TRAINED_HUNTER), PET or PET_EXOTIC in the
+--      raw, not ADOPTS_OWNER, of a race the citizen has a LikeCreature
+--      preference for; one is picked at random. DF assigns it with
+--      0x140E74DA0, the routine the work animal screen uses: adoption flag
+--      off, PetOwner, off every cage and chain assignment, create_nemesis
+--      (0, 1, false), reaction cache reset, PET_OWNER hf link (pet's figure
+--      to owner's figure, strength 100) with its history event, and a name
+--      from the owner's civ if it has none. The citizen gets the AdoptedPet
+--      thought: AFFECTION if they value NATURE above 10 or have
+--      LOVE_PROPENSITY or EMOTIONALLY_OBSESSIVE above 60, else HAPPINESS
+--      (0x140E38B5F). No announcement.
+--      DF never adopts a slave: slave races carry no PET token.
+--      adoption.run() takes the same steps with slaves as the candidates and
+--      two changes. The goblin's own personality stands in for LikeCreature:
+--      POWER above 10 (the bar DF's AdoptedPet reaction uses for "values"),
+--      then DF's facet roll on CRUELTY at 61 (its "above 60" bar), so the
+--      crueler the goblin, the likelier. Both are read the way DF reads
+--      them; values fall back to the culture (the entity's VALUE tokens), so
+--      most goblins agree and the CRUELTY spread makes the exceptions. And a
+--      slave held in a cage or chain, or a baby kept caged until grown
+--      (header 9), is not a candidate. Kept from the old version: the
+--      slave's own reaction (MISERY, Jailed). DF's work animal screen still
+--      assigns any slave to any goblin.
+--
+--   9. CAGES AND RELEASE (read from Dwarf Fortress.exe 53.17):
+--      DF releases a caged unit itself. A built cage posts ReleasePet or
+--      ReleaseLargeCreature for every occupant missing from its
+--      assigned_units (cage vmethod 31, 0x1405806C0). The worker's job step
+--      uncages the unit (0x14137F3D0: CONTAINED_IN_ITEM / CONTAINS_UNIT
+--      refs, a JailReleased thought, the caged and trade flags, its path,
+--      the reaction cache) and sets it down on the worker's own tile
+--      (0x141392330). release_from_cage() puts the unit on the cage's tile
+--      instead and skips DF's steps. Adults walk off fine, but an orphan
+--      baby released that way (U7358, 2026-12-02) vanished from the map and
+--      every list while staying alive. The cause is not pinned down, so a
+--      snatched baby is kept caged until it grows (finish_enslave), and so
+--      is a caged baby that is freed (free(), state.caged_freed): a baby
+--      waits in the cage rather than risk vanishing.
+--      Growth inside a cage: DF asks for a redraw when a unit straps or draws
+--      gear, changes profession or transforms, not when it grows, and a
+--      caged unit does none of those. growth.scan_cages() asks for it
+--      (measured 2026-12-03: a caged human child kept the baby sprite until
+--      redrawn).
+--
+--   NOTE: the main chunk is at Lua's limit of 200 locals; one more top-level
+--      local stops this file loading ("too many local variables"). New
+--      helpers go into tables (growth, adoption).
 -- ==========================================
 
 local repeatUtil = require('repeat-util')
@@ -198,6 +271,8 @@ local function default_state()
         war_uniform_id = -1,
         hunter_uniform_id = -1,
         slave_uniforms = {},
+        -- [tostring(unit_id)] = true: freed babies kept caged until grown (header 9)
+        caged_freed = {},
         stats = { enslaved = 0, freed = 0, snatched = 0 },
     }
 end
@@ -225,6 +300,7 @@ local function load()
     if state.war_uniform_id == nil then state.war_uniform_id = -1 end
     if state.hunter_uniform_id == nil then state.hunter_uniform_id = -1 end
     state.slave_uniforms = state.slave_uniforms or {}
+    state.caged_freed = state.caged_freed or {}
     state.stats = state.stats or { enslaved = 0, freed = 0, snatched = 0 }
 end
 
@@ -539,11 +615,25 @@ end
 -- Adds our SLAVE entity link (strength 100) with its history event. Not for
 -- babies or children: DF draws a juvenile with a SLAVE link as an adult
 -- (header 7), so callers skip it until poll()'s grow-up branch.
+-- Like DF's own entity-link add (0x140BAFBB0), a FORMER_SLAVE link to the
+-- same civ comes off first and its strength carries over if higher, so a
+-- freed slave taken again is listed as a slave, not as both.
 local function add_slave_link(hf, civ_id)
     if not SlaveLink or has_link(hf, SlaveLink, civ_id) then return end
+    local strength = 100
+    if FormerSlaveLink then
+        for k = #hf.entity_links - 1, 0, -1 do
+            local l = hf.entity_links[k]
+            if FormerSlaveLink:is_instance(l) and l.entity_id == civ_id then
+                if l.link_strength > strength then strength = l.link_strength end
+                hf.entity_links:erase(k)
+                l:delete()
+            end
+        end
+    end
     local link = SlaveLink:new()
     link.entity_id = civ_id
-    link.link_strength = 100
+    link.link_strength = strength
     hf.entity_links:insert('#', link)
     link_event(true, civ_id, hf.id, LINK_TYPE.SLAVE)
 end
@@ -576,6 +666,59 @@ end
 -- True for a baby or child.
 local function is_juvenile_unit(u)
     return u.profession == df.profession.BABY or u.profession == df.profession.CHILD
+end
+
+-- ---- GROWING UP: ONE REDRAW PER STAGE ----
+-- DF's growth asks only for a portrait redraw (header 7). poll() calls
+-- growth.redraw() for every slave and every captive being broken in, and
+-- growth.scan_cages() for anyone else in a cage (header 9). rec.stage holds
+-- the stage last seen; when it changes, DF is asked for one redraw through
+-- the flag DF itself uses. Safe for babies and children because they carry
+-- no SLAVE link (header 7), so both of DF's bakers pick the same layer set.
+-- A record with no stage yet (new, or from an older version) only stores
+-- it. growth.redraw() returns true when rec changed, so the caller saves.
+-- One table, not separate locals: the main chunk is at Lua's 200-local
+-- limit (header NOTE).
+local growth = { caged = {} }
+
+function growth.redraw(u, rec)
+    local stage = (u.profession == df.profession.BABY and 'baby')
+        or (u.profession == df.profession.CHILD and 'child')
+        or 'grown'
+    if rec.stage == stage then return false end
+    if rec.stage ~= nil then
+        u.flags4.any_texture_must_be_refreshed = true
+    end
+    rec.stage = stage
+    return true
+end
+
+-- Anyone in a cage who is not a slave or a captive being broken in (a
+-- captive still waiting, a caged pet): their stages live in growth.caged,
+-- keyed by unit id, runtime only, because a load redraws every unit anyway
+-- (texpos starts empty). Units that leave the cages drop out.
+function growth.scan_cages()
+    local seen = {}
+    for _, cage in ipairs(df.global.world.items.other.CAGE) do
+        for _, ref in ipairs(cage.general_refs) do
+            if df.general_ref_contains_unitst:is_instance(ref) then
+                local cu = df.unit.find(ref.unit_id)
+                if cu and not dfhack.units.isDead(cu) and not is_slave(cu)
+                    and not state.breaking[tostring(cu.id)] then
+                    local rec = growth.caged[cu.id]
+                    if not rec then
+                        rec = {}
+                        growth.caged[cu.id] = rec
+                    end
+                    growth.redraw(cu, rec)
+                    seen[cu.id] = true
+                end
+            end
+        end
+    end
+    for id in pairs(growth.caged) do
+        if not seen[id] then growth.caged[id] = nil end
+    end
 end
 
 local function unassign_positions(u)
@@ -812,6 +955,42 @@ local function clear_revert_timer(u)
         if mt.id == rwt then
             u.status.misc_traits:erase(i)
             pcall(function() mt:delete() end)
+        end
+    end
+end
+
+-- ---- HOSPITAL: HOLD THE REVERSION TIMER WHILE LAID UP ----
+-- Trainers cannot reach a slave laid up in bed (DF pauses training while
+-- should_not_move, measured 2026-12-01), so RevertWildTimer can run out on
+-- the hospital bed (Tura, header 2). While she is laid up, keep at least
+-- 3 days (3600 ticks) on the timer so a trainer can come once she is up.
+-- rec.last_revert_timer follows the raise so update_slave_feelings() does
+-- not read it as a training session.
+-- Laid up = any of:
+--   unconscious (counters.unconscious);
+--   health.flags.should_not_move (DF's SHOULD_NOT_MOVE patient flag);
+--   flags1.on_ground (DF's GROUNDED: lying down, conscious or not);
+--   on DF's Rest job (REST: an injured unit lying in bed to heal).
+-- RecoverWounded is not checked: that job (BEDCARRY) belongs to whoever
+-- carries the patient. Units without the timer (Domesticated) are skipped.
+local REVERT_FLOOR_IN_BED = 3600
+
+local function hold_revert_timer_in_bed(u, rec)
+    if not u.status or not u.status.misc_traits then return end
+    local j = u.job.current_job
+    local laid_up = is_unconscious(u)
+        or (u.health ~= nil and u.health.flags.should_not_move)
+        or u.flags1.on_ground
+        or (j ~= nil and j.job_type == df.job_type.Rest)
+    if not laid_up then return end
+    local rwt = df.misc_trait_type.RevertWildTimer
+    for _, mt in ipairs(u.status.misc_traits) do
+        if mt.id == rwt then
+            if mt.value < REVERT_FLOOR_IN_BED then
+                mt.value = REVERT_FLOOR_IN_BED
+                if rec then rec.last_revert_timer = REVERT_FLOOR_IN_BED end
+            end
+            return
         end
     end
 end
@@ -1823,7 +2002,7 @@ local function finish_enslave(u, brec)
     local is_juvenile = is_baby or is_child
     -- Orphan babies disappear from the map and UI if popped out of a cage
     -- without a carrier (seen 2026-12-02 on U7358). Keep them caged as
-    -- Domesticated slaves until poll() sees them age up to CHILD.
+    -- Domesticated slaves until poll() sees them age up to CHILD (header 9).
     if not is_baby then
         if u.flags1.caged then release_from_cage(u) end
         if u.flags1.chained then release_from_chain(u) end
@@ -2066,10 +2245,17 @@ function free(u)
     local our_civ = df.global.plotinfo.civ_id
     local our_grp = df.global.plotinfo.group_id
 
-    if u.flags1.caged then release_from_cage(u) end
+    -- A caged baby stays caged, and on its cage's assignment, until it
+    -- grows (header 9): poll() section 1d lets it out as a child. An orphan
+    -- baby popped out of a cage vanished (U7358).
+    if u.flags1.caged and u.profession == df.profession.BABY then
+        state.caged_freed[key] = true
+    else
+        if u.flags1.caged then release_from_cage(u) end
+        unassign_from_cages(u.id)
+    end
     if u.flags1.chained then release_from_chain(u) end
     unlink_dragger(u, false)
-    unassign_from_cages(u.id)
     if state.snatch_marks[key] then
         state.snatch_marks[key] = nil
         sync_snatch_haul_suppression()
@@ -2941,6 +3127,8 @@ local function reapply_slaves()
         elseif dfhack.units.isActive(u) and u.flags1.tame
             and u.civ_id == our_civ and is_trained_level(u.training_level) then
             apply_slave_runtime_flags(u)
+            -- A slave saved while laid up gets her timer floor before DF ticks.
+            hold_revert_timer_in_bed(u, state.slaves[key])
             local juvenile = is_juvenile_unit(u)
             -- Slaves enslaved before promotion existed (header 6). They now
             -- carry our civ, so the new figure joins it; take it out of the
@@ -3007,30 +3195,193 @@ local function reapply_slaves()
     if changed then save() end
 end
 
-local function try_adopt_slave(u)
-    if not u.flags3.available_for_adoption or u.relationship_ids.PetOwner ~= -1 then
-        return
+-- ---- ADOPTION: DF'S OWN, WITH THE GOBLIN'S PERSONALITY AS THE GATE ----
+-- Header 8 has DF's routine and what changes for slaves. One table, not
+-- separate locals: the main chunk is at Lua's 200-local limit (header NOTE).
+local adoption = {}
+
+-- DF's odds per tick per citizen (1789570 in 2^31 - 1, 0x140DDDDCF), turned
+-- into odds per poll, since poll() runs every POLL_TICKS ticks.
+adoption.ROLL = 1 - (1 - 1789570 / 2147483647) ^ POLL_TICKS
+
+-- A value as DF reads it (0x140E30480): the unit's own value entry, else its
+-- cultural identity's, else its civ's, else 0.
+function adoption.value(soul, vtype)
+    local p = soul.personality
+    for _, v in ipairs(p.values) do
+        if v.type == vtype then return v.strength end
     end
-    if math.random(1, 15) ~= 1 then return end
-    local ux, uy, uz = dfhack.units.getPosition(u)
-    if not ux then return end
-    for _, c in ipairs(dfhack.units.getCitizens(true)) do
-        if c.id ~= u.id and not dfhack.units.isDead(c) and not c.flags1.caged
-            and not is_slave(c) and c.profession ~= df.profession.BABY then
-            local cx, cy, cz = dfhack.units.getPosition(c)
-            if cz == uz and math.abs(cx - ux) <= 4 and math.abs(cy - uy) <= 4 then
-                u.relationship_ids.PetOwner = c.id
-                u.flags3.available_for_adoption = false
-                local st, cap = scale_slave_stress(u, 1100, 20000)
-                add_emotion(u, 'MISERY', 'Jailed', st, cap, 1)
-                if is_goblin_unit(c) and not is_goblin_unit(u) then
-                    local elf = is_elf_unit(u)
-                    add_emotion(c, elf and 'GRIM_SATISFACTION' or 'AMUSEMENT', 'AdoptedPet',
-                        elf and -2400 or -1500, CRUEL_FLOOR, 1)
-                end
-                announce(unit_name(c) .. ' has adopted ' .. unit_name(u) .. ' as a pet.', COLOR_YELLOW)
-                return
-            end
+    if p.cultural_identity ~= -1 then
+        local ci = df.cultural_identity.find(p.cultural_identity)
+        if ci then return ci.values[vtype] end
+    end
+    if p.civ_id ~= -1 then
+        local en = df.historical_entity.find(p.civ_id)
+        if en then return en.resources.values[vtype] end
+    end
+    return 0
+end
+
+-- A facet as DF reads it (0x140073B70): the base facet plus any temporary
+-- change (a syndrome's), held to 0-100.
+function adoption.facet(soul, facet)
+    local p = soul.personality
+    local v = p.traits[facet]
+    local tc = p.temporary_trait_changes
+    if tc then
+        v = v + tc.traits[facet]
+        if v < 0 then v = 0 elseif v > 100 then v = 100 end
+    end
+    return v
+end
+
+-- DF's facet-above-threshold roll (0x140E29A90): false below t, otherwise
+-- true with chance (facet - t + 1) / (101 - t).
+function adoption.facet_above(soul, facet, t)
+    local v = adoption.facet(soul, facet)
+    if v < t then return false end
+    local n = 101 - t
+    local r = n > 1 and math.random(0, n - 1) or 0
+    return v - t >= r
+end
+
+-- DF's gate on the adopting citizen (0x140DDD4D0), with "ours" read as a
+-- citizen who is not a slave.
+function adoption.can_adopt(c)
+    if dfhack.units.isDead(c) or not dfhack.units.isCitizen(c) or is_slave(c) then
+        return false
+    end
+    if c.flags1.caged or c.flags1.chained or not c.status.current_soul then
+        return false
+    end
+    if not c.enemy.caste_flags.CAN_LEARN or c.enemy.undead then return false end
+    if c.following or c.mood ~= df.mood_type.None then return false end
+    if c.profession >= df.profession.HAMMERMAN
+        and c.profession <= df.profession.RECRUIT then
+        return false
+    end
+    for _, mt in ipairs(c.status.misc_traits) do
+        if mt.id == df.misc_trait_type.Migrant then return false end
+    end
+    return true
+end
+
+-- Owned pets as DF counts them (0x14138EF30): pet items with this owner plus
+-- living units with this PetOwner.
+function adoption.owned_pets(c)
+    local n = 0
+    for _, it in ipairs(df.global.world.items.other.PET) do
+        if it.owner_id == c.id then n = n + 1 end
+    end
+    for _, x in ipairs(df.global.world.units.active) do
+        if not x.flags1.inactive and x.relationship_ids.PetOwner == c.id then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+-- DF's pet cap (0x141364430): 4, or for a position holder in the fort's civ
+-- or site government 4 + (30001 - best precedence) / 2250.
+function adoption.pet_cap(c)
+    local civ = df.global.plotinfo.civ_id
+    local grp = df.global.plotinfo.group_id
+    local best = 30001
+    for _, np in ipairs(dfhack.units.getNoblePositions(c) or {}) do
+        local en, pos = np.entity, np.position
+        if en and pos and (en.id == civ or en.id == grp)
+            and pos.precedence < best then
+            best = pos.precedence
+        end
+    end
+    return 4 + math.floor((30001 - best) / 2250)
+end
+
+-- In place of DF's LikeCreature preference (header 8): values POWER above
+-- 10, then DF's CRUELTY roll at 61.
+function adoption.wants_slave(c)
+    local soul = c.status.current_soul
+    if adoption.value(soul, df.value_type.POWER) <= 10 then return false end
+    return adoption.facet_above(soul, df.personality_facet_type.CRUELTY, 61)
+end
+
+-- DF's PET_OWNER link as 0x140E74DA0 writes it: on the pet's figure, aimed
+-- at the owner's figure, strength 100, with its history event.
+function adoption.add_pet_owner_link(pet_hf, owner_hf_id)
+    for _, l in ipairs(pet_hf.histfig_links) do
+        if df.histfig_hf_link_pet_ownerst:is_instance(l)
+            and l.target_hf == owner_hf_id then
+            return
+        end
+    end
+    local l = df.histfig_hf_link_pet_ownerst:new()
+    l.target_hf = owner_hf_id
+    l.link_strength = 100
+    pet_hf.histfig_links:insert('#', l)
+    local ev = df.history_event_add_hf_hf_linkst:new()
+    ev.year = df.global.cur_year
+    ev.seconds = df.global.cur_year_tick
+    ev.hf = pet_hf.id
+    ev.hf_target = owner_hf_id
+    ev.type = df.histfig_hf_link_type.PET_OWNER
+    ev.id = df.global.hist_event_next_id
+    df.global.world.history.events:insert('#', ev)
+    df.global.hist_event_next_id = df.global.hist_event_next_id + 1
+end
+
+-- DF's assignment (0x140E74DA0) and the adopter's AdoptedPet thought.
+-- DF would also name an unnamed pet; slaves always have names.
+function adoption.adopt(u, c)
+    u.flags3.available_for_adoption = false
+    u.relationship_ids.PetOwner = c.id
+    unassign_from_cages(u.id)
+    for _, b in ipairs(df.global.world.buildings.other.CHAIN) do
+        if b.assigned == u then b.assigned = nil end
+    end
+    local hf = promote_to_histfig(u)
+    flush_rel_map(u)
+    if hf and c.hist_figure_id >= 0 then
+        adoption.add_pet_owner_link(hf, c.hist_figure_id)
+    end
+    local soul = c.status.current_soul
+    local F = df.personality_facet_type
+    local fond = adoption.value(soul, df.value_type.NATURE) > 10
+        or adoption.facet(soul, F.LOVE_PROPENSITY) > 60
+        or adoption.facet(soul, F.EMOTIONALLY_OBSESSIVE) > 60
+    add_emotion(c, fond and 'AFFECTION' or 'HAPPINESS', 'AdoptedPet',
+        nil, nil, 0, u.race)
+    -- The slave's own reaction is this mod's; DF gives a pet none.
+    local st, cap = scale_slave_stress(u, 1100, 20000)
+    add_emotion(u, 'MISERY', 'Jailed', st, cap, 1)
+end
+
+-- One poll of DF's adoption. Candidates are filtered as DF filters pets
+-- (living, unowned, flagged for adoption, profession STANDARD, CHILD or
+-- BABY), minus slaves held in a cage or chain and babies kept caged until
+-- grown. Each citizen then rolls DF's odds and, past DF's gate, its pet cap
+-- and the personality gate, takes one candidate picked at random.
+function adoption.run()
+    local cands = {}
+    for key, rec in pairs(state.slaves) do
+        local u = df.unit.find(tonumber(key))
+        if u and not dfhack.units.isDead(u) and dfhack.units.isActive(u)
+            and u.relationship_ids.PetOwner == -1
+            and u.flags3.available_for_adoption
+            and (u.profession == df.profession.STANDARD
+                or u.profession == df.profession.CHILD
+                or u.profession == df.profession.BABY)
+            and not u.flags1.caged and not u.flags1.chained
+            and not rec.caged_baby then
+            cands[#cands + 1] = u
+        end
+    end
+    if #cands == 0 then return end
+    for _, c in ipairs(df.global.world.units.active) do
+        if #cands == 0 then return end
+        if math.random() < adoption.ROLL and adoption.can_adopt(c)
+            and adoption.owned_pets(c) < adoption.pet_cap(c)
+            and adoption.wants_slave(c) then
+            adoption.adopt(table.remove(cands, math.random(1, #cands)), c)
         end
     end
 end
@@ -4154,7 +4505,7 @@ local function poll()
     local now = now_ticks()
     local claimed_gear = nil
 
-    -- 1. Prune dead slaves, catch wild reversions, sync titles, feelings, adoptions, and combat gear.
+    -- 1. Prune dead slaves, catch wild reversions, sync titles, feelings, and combat gear.
     for key, rec in pairs(state.slaves) do
         local uid = tonumber(key)
         local u = df.unit.find(uid)
@@ -4193,14 +4544,18 @@ local function poll()
                     u.status.labors[df.unit_labor.ANIMALTRAIN] = false
                     changed = true
                 end
+                if growth.redraw(u, rec) then changed = true end
                 sync_slave_title(u)
+                hold_revert_timer_in_bed(u, rec)
                 if update_slave_feelings(u, rec) then changed = true end
-                try_adopt_slave(u)
                 if enforce_combat_slave_duty(u) then changed = true end
                 claimed_gear = equip_combat_slave(u, now, claimed_gear)
             end
         end
     end
+
+    -- 1a. DF's own adoption with slaves as the candidates (header 8).
+    adoption.run()
 
     -- 1b. Register fort-born Domesticated offspring of slave mothers, mark caged outsiders,
     -- and unlock caged/tamed PET_EXOTIC beasts so DF lists them in Creatures -> Other/Pets.
@@ -4280,6 +4635,8 @@ local function poll()
             end
             changed = true
         else
+            -- A captive can grow up while waiting between rounds.
+            if growth.redraw(u, brec) then changed = true end
             u.flags2.resident = false
             u.enemy.caste_flags.PET = false
             local want_civ = (brec.orig_civ and brec.orig_civ >= 0 and brec.orig_civ ~= our_civ)
@@ -4296,6 +4653,23 @@ local function poll()
             else
                 remove_training_assignment(uid)
             end
+        end
+    end
+
+    -- 1d. Anyone else in a cage who grows up gets one redraw (header 9).
+    growth.scan_cages()
+    -- Freed babies kept caged (free()) come out once they are children; an
+    -- entry also drops if the unit is gone or no longer caged.
+    for key in pairs(state.caged_freed) do
+        local cu = df.unit.find(tonumber(key))
+        if not cu or dfhack.units.isDead(cu) or not cu.flags1.caged then
+            state.caged_freed[key] = nil
+            changed = true
+        elseif cu.profession ~= df.profession.BABY then
+            release_from_cage(cu)
+            unassign_from_cages(cu.id)
+            state.caged_freed[key] = nil
+            changed = true
         end
     end
 
@@ -4829,6 +5203,7 @@ function stop()
     combat_train_want = {}
     combat_duty_cd = {}
     deploy_hold_until = {}
+    growth.caged = {}
     logged_errors = {}
     running = false
 end
