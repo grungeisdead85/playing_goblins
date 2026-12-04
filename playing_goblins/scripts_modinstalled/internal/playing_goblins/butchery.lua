@@ -606,7 +606,7 @@ local function poll()
             end
         end
     end
-    -- A noted slaughter job that is gone: if its unit is dead, it was
+    -- A noted slaughter job that is gone; if its unit is dead, it was
     -- slaughtered (see the header for why the completion event misses
     -- these), so its parts become food now. A live unit means the job was
     -- cancelled, and the note goes after the grace polls.
