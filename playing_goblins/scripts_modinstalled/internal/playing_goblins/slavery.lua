@@ -106,9 +106,13 @@ local function default_state()
         -- Configurable combat uniforms (-1 = default auto-gear, -2 = unarmed/none, >=0 = entity_uniform.id)
         war_uniform_id = -1,
         hunter_uniform_id = -1,
+        -- Work slaves' uniform (-1 = DF's own clothing, >=0 = entity_uniform.id; uniforms.lua)
+        work_uniform_id = -1,
         slave_uniforms = {},
-        -- [tostring(unit_id)] = true: freed babies kept caged until grown (cages.lua header)
+        -- [tostring(unit_id)] = true: freed or released babies kept caged until grown (cages.lua header)
         caged_freed = {},
+        -- [tostring(unit_id)] = cage building id: released, waiting for DF's Release job (cages.lua)
+        releasing = {},
         stats = { enslaved = 0, freed = 0, snatched = 0 },
     }
 end
@@ -135,8 +139,10 @@ local function load()
     state.freed_ids = state.freed_ids or {}
     if state.war_uniform_id == nil then state.war_uniform_id = -1 end
     if state.hunter_uniform_id == nil then state.hunter_uniform_id = -1 end
+    if state.work_uniform_id == nil then state.work_uniform_id = -1 end
     state.slave_uniforms = state.slave_uniforms or {}
     state.caged_freed = state.caged_freed or {}
+    state.releasing = state.releasing or {}
     state.stats = state.stats or { enslaved = 0, freed = 0, snatched = 0 }
 end
 
@@ -276,17 +282,56 @@ function is_unconscious(u)
     return u ~= nil and (u.counters.unconscious or 0) > 0
 end
 
+-- ---- DF'S OWN INCAPACITATION (read from the 53.17 exe, 2026-12-04) ----
+-- DF treats a unit as unable to act when it is unconscious (counters.
+-- unconscious > 0), webbed (counters.webbed 10+) or paralyzed (counters2.
+-- paralysis 100+). The same three tests, at the same thresholds, wherever
+-- it matters:
+--   - DF's job code tests exactly these three (0x14133d490, 0x14133d710),
+--     and its job cancel reasons include Unconscious, Webbed, Paralyzed;
+--   - the unit sheet says "Unconscious", "Webbed", "Paralyzed" (short of the
+--     thresholds: "Partially webbed", "Partially paralyzed", "Sluggish");
+--   - its grip-struggle roll is 0 (0x141383c50; contest.lua);
+--   - its stand test fails (0x141344920), as it does for babies and for any
+--     unit whose working legs (one more on a crutch) are not more than half
+--     its legs.
+-- Sleep is unconsciousness to DF: a unit asleep in bed on its Sleep or Rest
+-- job has its unconscious counter held at 2 (0x14136d4ee). Short of the
+-- thresholds a unit is hampered, not stopped; contest.lua weighs that the
+-- way DF's struggle roll does.
+function is_incapacitated(u)
+    if not u then return false end
+    return (u.counters.unconscious or 0) > 0
+        or (u.counters.webbed or 0) >= 10
+        or (u.counters2.paralysis or 0) >= 100
+end
+
+-- Asleep: on DF's Sleep job and gone to sleep. DF's own sign is the
+-- unconscious counter (above); lying on the job's own tile is a fallback
+-- in case a sleeper ever shows 0. A unit still walking to bed is awake.
+function is_asleep(u)
+    local j = u and u.job.current_job
+    if not j or j.job_type ~= df.job_type.Sleep then return false end
+    if (u.counters.unconscious or 0) > 0 then return true end
+    local x, y, z = dfhack.units.getPosition(u)
+    return x ~= nil and x == j.pos.x and y == j.pos.y and z == j.pos.z
+end
+
 -- Incapacitated enough to spare and haul in combat (covers war spiders too).
 -- Predators, bosses, and large non-sapients (>= 15000 size_cur) require true
--- incapacitation (unconscious, paralyzed, or webbed) so boss fights don't stall
--- while the beast is still awake and biting.
+-- incapacitation so boss fights don't stall while the beast is still awake
+-- and biting: DF's own (is_incapacitated), with a knockout that will last.
+-- A knockout from a blow is 350 to 699 ticks (0x1413d8a62), so 250+ left
+-- keeps it down for the haul, and a sleeper (counter held at 2) or a unit
+-- about to come round is not taken for downed.
 function is_downed(u)
     if not u then return false end
     if u.profession == df.profession.BABY then return true end
     local unc = u.counters.unconscious or 0
-    local web = u.counters.webbed or 0
-    local par = u.counters2.paralysis or 0
-    if unc >= 250 or par >= 75 or web > 0 then return true end
+    if unc >= 250 or (u.counters.webbed or 0) >= 10
+        or (u.counters2.paralysis or 0) >= 100 then
+        return true
+    end
     if not caste_flag(u, 'CAN_LEARN') and is_predator_or_large_beast(u) then
         return false
     end
@@ -299,12 +344,9 @@ function is_downed(u)
     return false
 end
 
--- Asleep, unconscious, webbed, paralyzed, or dizzy/nauseous (quiet-snatch eligible).
+-- Downed, incapacitated, asleep, or dizzy/nauseous (quiet-snatch eligible).
 function is_vulnerable(u)
-    if is_downed(u) then return true end
-    if u.job.current_job and u.job.current_job.job_type == df.job_type.Sleep then
-        return true
-    end
+    if is_downed(u) or is_incapacitated(u) or is_asleep(u) then return true end
     if (u.counters.dizziness or 0) > 0 or (u.counters.nausea or 0) > 0 then
         return true
     end
@@ -317,6 +359,15 @@ end
 
 function is_breaking(u)
     return u ~= nil and state.breaking[tostring(u.id)] ~= nil
+end
+
+-- Let go and waiting to come out of the cage: DF's Release job still to
+-- come (state.releasing, cages.lua), or a baby waiting to be a child
+-- (state.caged_freed).
+function is_releasing(u)
+    if not u then return false end
+    local key = tostring(u.id)
+    return state.releasing[key] ~= nil or state.caged_freed[key] ~= nil
 end
 
 function get_breaking_progress(u)
@@ -389,6 +440,7 @@ end
 function enslave(u) return breaking.enslave(u) end
 function cancel_breaking(u) return breaking.cancel_breaking(u) end
 function free(u) return breaking.free(u) end
+function release(u) return breaking.release(u) end
 function set_snatch(u, on) return snatching.set_snatch(u, on) end
 function enslave_block_reason(u) return cages.enslave_block_reason(u) end
 function snatch_block_reason(u) return cages.snatch_block_reason(u) end
@@ -571,8 +623,9 @@ local function poll()
 
     -- 1d. Anyone else in a cage who grows up gets one redraw (growth.lua header).
     growth.scan_cages()
-    -- Freed babies kept caged (free()) come out once they are children; an
-    -- entry also drops if the unit is gone or no longer caged.
+    -- Freed or released babies kept caged (breaking.free(), breaking.release())
+    -- come out once they are children; an entry also drops if the unit is
+    -- gone or no longer caged.
     for key in pairs(state.caged_freed) do
         local cu = df.unit.find(tonumber(key))
         if not cu or dfhack.units.isDead(cu) or not cu.flags1.caged then
@@ -805,11 +858,32 @@ local function poll()
     -- 3b. Goblin waterfall-of-cruelty thoughts, mist neutralization, and slave torment.
     feelings.poll_goblin_cruelty()
 
-    -- 4. Re-attach any dungeon cages once their haul finishes, cancels, or vanishes.
+    -- 4. Releases from the cage panel (breaking.release): once DF's Release
+    --    job has the unit out of the cage, or it is gone or put back on a
+    --    cage's assignment, the entry drops so its cage can rejoin its zones.
+    local releasing_cage = {}
+    for key, cid in pairs(state.releasing) do
+        local ru = df.unit.find(tonumber(key))
+        if not ru or dfhack.units.isDead(ru) or not ru.flags1.caged
+            or cages.assigned_cage_of(ru.id) then
+            state.releasing[key] = nil
+            changed = true
+            if ru and not dfhack.units.isDead(ru) and not ru.flags1.caged then
+                announce(unit_name(ru) .. ' has been let out of the cage.', COLOR_WHITE)
+            end
+        else
+            releasing_cage[cid] = true
+        end
+    end
+
+    -- Re-attach any dungeon cages once their haul finishes, cancels, or
+    -- vanishes, unless a release is still waiting on them.
     for cid_str in pairs(state.detached_cages) do
         local cid = tonumber(cid_str)
         local cage = cid and df.building.find(cid)
-        if not cage or not df.building_cagest:is_instance(cage)
+        if releasing_cage[cid] then
+            -- held detached until DF's Release job is done (above)
+        elseif not cage or not df.building_cagest:is_instance(cage)
             or cages.cage_occupied(cage) or #cage.assigned_units == 0 then
             cages.reattach_dungeon_zones(cid)
             changed = true

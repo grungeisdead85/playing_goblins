@@ -16,7 +16,10 @@
 --   uncages the unit (0x14137F3D0: CONTAINED_IN_ITEM / CONTAINS_UNIT
 --   refs, a JailReleased thought, the caged and trade flags, its path,
 --   the reaction cache) and sets it down on the worker's own tile
---   (0x141392330). release_from_cage() puts the unit on the cage's tile
+--   (0x141392330). release_via_job() (the cage panel's Release) leaves it
+--   to that job: off the cage's assignment, with the cage detached from
+--   its dungeon zones as for a haul until the unit is out.
+--   release_from_cage() puts the unit on the cage's tile
 --   instead and skips DF's steps. Adults walk off fine, but an orphan
 --   baby released that way (U7358, 2026-12-02) vanished from the map and
 --   every list while staying alive. The cause is not pinned down, so a
@@ -385,6 +388,25 @@ function release_from_cage(u)
     u.flags1.caged = false
     if not x then x, y, z = dfhack.units.getPosition(u) end
     if x then dfhack.units.teleport(u, xyz2pos(x, y, z)) end
+end
+
+-- Release the way DF does it (header: CAGES AND RELEASE): off the cage's
+-- assignment, so the built cage posts its own Release job and a worker sets
+-- the unit down on the worker's tile. The cage is detached from its dungeon
+-- zones first, as for a haul (snatching.lua header), and state.releasing
+-- keeps it detached until the unit is out (poll() section 4, slavery.lua).
+-- Unassign comes first: unassign_from_cages() re-attaches a detached cage
+-- left with no assignment. Only a built cage posts the job.
+function release_via_job(u)
+    local item = dfhack.units.getContainer(u)
+    local b = item and dfhack.items.getHolderBuilding(item)
+    if not (b and df.building_cagest:is_instance(b)) then
+        return false, 'Not in a built cage.'
+    end
+    unassign_from_cages(u.id)
+    detach_dungeon_zones(b)
+    slavery.state.releasing[tostring(u.id)] = b.id
+    return true
 end
 
 function release_from_chain(u)

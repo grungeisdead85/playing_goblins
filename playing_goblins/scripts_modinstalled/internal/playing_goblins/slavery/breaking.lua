@@ -3,10 +3,10 @@
 -- ==========================================
 -- SLAVERY: BREAKING IN, ENSLAVING AND FREEING
 -- ==========================================
--- Breaking a captive in round by round, enslaving, freeing, and slave
--- upkeep: titles, runtime flags, reverting to wild, slaves born in the
--- fort, and putting it all back at load. Part of slavery.lua (overview and
--- file list there).
+-- Breaking a captive in round by round, enslaving, freeing, releasing from
+-- a cage, and slave upkeep: titles, runtime flags, reverting to wild,
+-- slaves born in the fort, and putting it all back at load. Part of
+-- slavery.lua (overview and file list there).
 --
 -- MULTI-ROUND NATIVE BREAK-IN & REVERSION (measured 2026-11-30/12-02):
 --   Inserting a caged outsider into plotinfo.training.training_assignments
@@ -433,6 +433,32 @@ function free(u)
     slavery.save()
 
     slavery.announce(slavery.unit_name(u) .. ' has been freed and is now a citizen.', COLOR_LIGHTGREEN)
+    return true
+end
+
+-- ---- RELEASE (the cage panel's Release) ----
+-- Lets a captive out of its built cage the way DF does (cages.lua header:
+-- CAGES AND RELEASE): breaking in is cancelled first, then the cage posts
+-- DF's own Release job and a worker sets the unit down on the worker's
+-- tile. The unit stays what it was: a slave is still a slave, and a foreign
+-- prisoner (a marauder since it was caged) is hostile again once out, like
+-- DF's own released invaders. A baby waits in the cage until it is a child
+-- (state.caged_freed; poll() section 1d lets it out then).
+function release(u)
+    if not u or not u.flags1.caged then return false, 'Not in a cage.' end
+    if slavery.is_releasing(u) then return true end
+    if slavery.is_breaking(u) then cancel_breaking(u) end
+    local key = tostring(u.id)
+    if u.profession == df.profession.BABY then
+        slavery.state.caged_freed[key] = true
+        slavery.save()
+        slavery.announce(slavery.unit_name(u) .. ' will be let out once it is a child.', COLOR_GREY)
+        return true
+    end
+    local ok, why = cages.release_via_job(u)
+    if not ok then return false, why end
+    slavery.save()
+    slavery.announce('Releasing ' .. slavery.unit_name(u) .. ' from the cage.', COLOR_WHITE)
     return true
 end
 

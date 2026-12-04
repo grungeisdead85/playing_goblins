@@ -4,9 +4,9 @@
 -- SLAVERY: SLAVE GEAR AND UNIFORMS
 -- ==========================================
 -- Finding gear for war and hunting slaves, DF uniforms for the role rows
--- on Standing Orders and the per-slave choice on the unit sheet, and
--- handing the items to DF's own pickup job. Part of slavery.lua (overview
--- and file list there).
+-- on Standing Orders (war, hunter, work) and the per-slave choice on the
+-- unit sheet, and handing the items to DF's own pickup job. Part of
+-- slavery.lua (overview and file list there).
 --
 -- WAR / HUNTING SLAVE EQUIPMENT (measured 2026-12-02):
 --   Non-squad slaves never auto-equip via military uniforms, but adding
@@ -15,6 +15,18 @@
 --   slaves (verified 2026-12-02); DF draws Strapped melee weapons/shields
 --   into hand natively in combat, while HUNT labor natively equips bows,
 --   quivers, and shared Hunters ammo.
+--
+-- WORK SLAVES (2026-12-04):
+--   Any other slave can have a DF uniform too: the Work slave row on
+--   Standing Orders, or the unit sheet's selector. A work slave wears the
+--   uniform's clothing and armor (body, head, legs, hands, feet) through
+--   the same pickup job, never its weapons or shield, and its own weapons
+--   (the pick or axe it works with) are never dropped. Default leaves it to
+--   DF's own clothing, as before.
+--   DF's Squads > Equip screen cannot list combat slaves: its rows are squad
+--   positions (squad_equipment_interfacest.squad_id / squad_pos), so only a
+--   squad member has one; the role rows and the unit sheet selector stand
+--   in for it.
 -- ==========================================
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
@@ -363,6 +375,8 @@ function get_role_uniform(role)
         return slavery.state.war_uniform_id ~= nil and slavery.state.war_uniform_id or -1
     elseif role == 'hunter' or role == df.profession.TRAINED_HUNTER then
         return slavery.state.hunter_uniform_id ~= nil and slavery.state.hunter_uniform_id or -1
+    elseif role == 'work' then
+        return slavery.state.work_uniform_id ~= nil and slavery.state.work_uniform_id or -1
     end
     return -1
 end
@@ -374,6 +388,9 @@ function set_role_uniform(role, unif_id)
         slavery.state.war_uniform_id = val
     elseif role == 'hunter' or role == df.profession.TRAINED_HUNTER then
         slavery.state.hunter_uniform_id = val
+    elseif role == 'work' then
+        -- Work slaves have no Unarmed choice: they never carry combat gear.
+        slavery.state.work_uniform_id = (val >= 0) and val or -1
     else
         return false
     end
@@ -413,7 +430,7 @@ function effective_slave_uniform(u)
     elseif u.profession == df.profession.TRAINED_HUNTER then
         return slavery.state.hunter_uniform_id ~= nil and slavery.state.hunter_uniform_id or -1
     end
-    return -1
+    return slavery.state.work_uniform_id ~= nil and slavery.state.work_uniform_id or -1
 end
 
 local function material_matches_category(mi, mc)
@@ -612,7 +629,10 @@ local function find_uniform_entry_item(u, upos, slot, entry, exact_mat, claimed,
     return best
 end
 
-local function equip_from_df_uniform(u, un, now, claimed_cache)
+-- worn_only (work slaves, header: WORK SLAVES): the uniform's weapon and
+-- shield entries are skipped, and the slave's own weapons and shields are
+-- never dropped (its pick or axe is a weapon item).
+local function equip_from_df_uniform(u, un, now, claimed_cache, worn_only)
     local is_ranged = u.status.labors[df.unit_labor.HUNT] and true or false
     local exact_mat = true
     pcall(function() exact_mat = un.flags.exact_matches == true end)
@@ -620,7 +640,11 @@ local function equip_from_df_uniform(u, un, now, claimed_cache)
     local entries_by_slot = {}
     local total_wanted = 0
     for _, slot in ipairs(UNIFORM_SLOTS) do
-        local arr = read_uniform_entries(un, slot)
+        local arr = {}
+        if not (worn_only and (slot.item_type == df.item_type.WEAPON
+                or slot.item_type == df.item_type.SHIELD)) then
+            arr = read_uniform_entries(un, slot)
+        end
         entries_by_slot[slot.key] = arr
         total_wanted = total_wanted + #arr
     end
@@ -629,6 +653,9 @@ local function equip_from_df_uniform(u, un, now, claimed_cache)
     -- civilian clothes or HUNT-managed bows/quivers/ammo).
     drop_unwanted_combat_gear(u, function(it)
         local t = it:getType()
+        if worn_only and (t == df.item_type.WEAPON or t == df.item_type.SHIELD) then
+            return true
+        end
         if is_ranged and t == df.item_type.SHIELD then return false end
         for _, slot in ipairs(UNIFORM_SLOTS) do
             if t == slot.item_type then
@@ -736,10 +763,39 @@ local function equip_from_df_uniform(u, un, now, claimed_cache)
     return claimed_cache
 end
 
+-- A work slave (header: WORK SLAVES): only a chosen DF uniform does anything,
+-- and only its clothing and armor; Default (-1, or Unarmed left over from a
+-- combat role) leaves the slave to DF's own clothing.
+local function equip_work_slave(u, now, claimed_cache)
+    -- Babies and children do no work and wear no uniform.
+    if u.profession == df.profession.BABY or u.profession == df.profession.CHILD then
+        return claimed_cache
+    end
+    if u.flags1.caged or u.flags1.chained or slavery.is_unconscious(u) then return claimed_cache end
+    local ux, uy, uz = dfhack.units.getPosition(u)
+    if prune_stale_pickups(u, ux and xyz2pos(ux, uy, uz) or nil) then
+        equip_cd[u.id] = 0
+    end
+    if now < (equip_cd[u.id] or 0) then return claimed_cache end
+    if u.health and u.health.flags and u.health.flags.should_not_move then
+        return claimed_cache
+    end
+    local j = u.job.current_job
+    if j and EQUIP_SKIP_JOBS[j.job_type] then return claimed_cache end
+    local un = find_df_uniform(effective_slave_uniform(u))
+    if not un then
+        equip_cd[u.id] = now + EQUIP_COOLDOWN
+        return claimed_cache
+    end
+    return equip_from_df_uniform(u, un, now, claimed_cache, true)
+end
+
+-- Called by poll() for every slave: war and hunting slaves get combat gear,
+-- the rest go to equip_work_slave() above.
 function equip_combat_slave(u, now, claimed_cache)
     if u.profession ~= df.profession.TRAINED_WAR
         and u.profession ~= df.profession.TRAINED_HUNTER then
-        return claimed_cache
+        return equip_work_slave(u, now, claimed_cache)
     end
     if u.flags1.caged or u.flags1.chained or slavery.is_unconscious(u) then return claimed_cache end
 

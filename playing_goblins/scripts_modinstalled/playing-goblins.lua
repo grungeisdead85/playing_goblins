@@ -192,6 +192,23 @@ local SWITCHES = {
       end,
       get = function() return slavery.get_role_uniform('hunter') end,
       set = function(v) slavery.set_role_uniform('hunter', v) end },
+    -- Every other slave: clothing and armor only (uniforms.lua header: WORK
+    -- SLAVES), so no Unarmed choice; Default is DF's own clothing.
+    { id = 'work_uniform', label = 'Work slave uniform:',
+      goblin_only = true,
+      dynamic_options = function()
+          local opts = {
+              { label = 'Default', value = -1, pen = COLOR_GREY },
+          }
+          if slavery and slavery.list_uniform_options then
+              for _, uo in ipairs(slavery.list_uniform_options()) do
+                  opts[#opts + 1] = { label = uo.name, value = uo.id, pen = COLOR_YELLOW }
+              end
+          end
+          return opts
+      end,
+      get = function() return slavery.get_role_uniform('work') end,
+      set = function(v) slavery.set_role_uniform('work', v) end },
 }
 
 GoblinSwitches = defclass(GoblinSwitches, overlay.OverlayWidget)
@@ -610,7 +627,7 @@ end
 -- Both share one class (CaptiveList) that differs only in where it sits
 -- and how it finds its captives.
 local LIST_ROWS = 4   -- two rows per captive (name, then Slaughter/Enslave): 9 rows total
-local NAME_WIDTH = 44 -- full row for the captive's name
+local NAME_WIDTH = 36 -- the captive's name; Release sits after it on the same row
 
 -- A captive's name for a row: the name as DF shows it (false identities
 -- included), nickname kept, profession left off; getReadableName added the
@@ -647,6 +664,7 @@ CaptiveList.ATTRS{
     viewscreens = 'dwarfmode/ViewSheets',
     frame = { w = 46, h = LIST_ROWS * 2 + 1 },
     find = DEFAULT_NIL,   -- each panel sets the function that lists captives
+    can_release = false,  -- built cages only: DF's Release job needs a built cage
 }
 
 function CaptiveList:init()
@@ -701,6 +719,37 @@ function CaptiveList:init()
                 return u and row_name(u) or ''
             end, pen = COLOR_LIGHTCYAN }},
             visible = function() return self.captives[i] ~= nil end,
+        }
+        -- Release, after the name: the cage posts DF's own Release job and a
+        -- worker lets the unit out (slavery.release); "Releasing" until then,
+        -- and for a baby until it is a child.
+        views[#views + 1] = widgets.HotkeyLabel{
+            view_id = 'release' .. i,
+            frame = { t = name_row, l = NAME_WIDTH + 1 },
+            label = 'Release',
+            auto_width = true,
+            visible = function()
+                local u = self.captives[i]
+                return self.can_release and u ~= nil and slavery ~= nil
+                    and not slavery.is_releasing(u)
+            end,
+            on_activate = function()
+                local u = self.captives[i]
+                if engine_ready() and u then
+                    butchery.set_mark(u, false)
+                    slavery.release(u)
+                end
+            end,
+        }
+        views[#views + 1] = widgets.Label{
+            view_id = 'releasing' .. i,
+            frame = { t = name_row, l = NAME_WIDTH + 1 },
+            text = {{ text = 'Releasing', pen = COLOR_GREY }},
+            visible = function()
+                local u = self.captives[i]
+                return self.can_release and u ~= nil and slavery ~= nil
+                    and slavery.is_releasing(u)
+            end,
         }
         views[#views + 1] = widgets.CycleHotkeyLabel{
             view_id = 'row' .. i,
@@ -845,13 +894,14 @@ LooseCageMarks.ATTRS{
 
 BuiltMarks = defclass(BuiltMarks, CaptiveList)
 BuiltMarks.ATTRS{
-    desc = 'Slaughter and enslave controls for prisoners in a built cage.',
+    desc = 'Slaughter, enslave and release controls for prisoners in a built cage.',
     -- Under the item row of the sheet's lower half (row 43, 0-based), with
     -- two blank rows: start on row 46, the 47th from the top: y = 47.
     -- Same columns as the loose cage panel: x = -51.
     default_pos = { x = -51, y = 47 },
     version = '2',
     find = built_captives,
+    can_release = true,
     visible = function()
         if not engine_ready() then return false end
         local list = built_captives()
@@ -875,9 +925,16 @@ local function is_combat_slave_unit(u)
         or u.profession == df.profession.TRAINED_HUNTER
 end
 
+-- Any grown slave can have a uniform (uniforms.lua header); only combat
+-- slaves get the Unarmed choice.
+local function is_uniform_slave_unit(u)
+    if not u or not slavery or not slavery.is_slave(u) then return false end
+    return u.profession ~= df.profession.BABY and u.profession ~= df.profession.CHILD
+end
+
 SlaveUniform = defclass(SlaveUniform, overlay.OverlayWidget)
 SlaveUniform.ATTRS{
-    desc = 'Uniform selector for a combat slave on its unit sheet.',
+    desc = 'Uniform selector for a slave on its unit sheet.',
     default_pos = { x = -52, y = 11 },
     default_enabled = true,
     viewscreens = 'dwarfmode/ViewSheets/UNIT',
@@ -887,7 +944,7 @@ SlaveUniform.ATTRS{
         local u = dfhack.gui.getSelectedUnit(true)
         return engine_ready() and unit_sheet_clear()
             and u ~= nil and not u.flags1.caged
-            and is_combat_slave_unit(u)
+            and is_uniform_slave_unit(u)
     end,
 }
 
@@ -906,7 +963,7 @@ function SlaveUniform:init()
             initial_option = -999,
             on_change = function(val)
                 local u = dfhack.gui.getSelectedUnit(true)
-                if engine_ready() and is_combat_slave_unit(u) then
+                if engine_ready() and is_uniform_slave_unit(u) then
                     slavery.set_slave_uniform_override(u, val == -999 and nil or val)
                 end
             end,
@@ -920,8 +977,10 @@ function SlaveUniform:render(dc)
     if u and w and slavery and slavery.list_uniform_options then
         local built = {
             { label = 'Role Default', value = -999, pen = COLOR_GREY },
-            { label = 'Unarmed',      value = -2,   pen = COLOR_BROWN },
         }
+        if is_combat_slave_unit(u) then
+            built[#built + 1] = { label = 'Unarmed', value = -2, pen = COLOR_BROWN }
+        end
         for _, uo in ipairs(slavery.list_uniform_options()) do
             built[#built + 1] = { label = uo.name, value = uo.id, pen = COLOR_YELLOW }
         end

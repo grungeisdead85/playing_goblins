@@ -8,13 +8,29 @@
 -- cruelty. Part of slavery.lua (overview and file list there).
 --
 -- EVENT-DRIVEN PSYCHOLOGY (measured 2026-12-01/12-02):
---   No background misery timer. Real negative DF thoughts (where
---   emotion_type.attrs[t].divider > 0) are amplified by training_level
---   (1.25x for fort-born Domesticated up to 2.40x for SemiWild), paired
+--   No background misery timer. A slave's stress from DF's own thoughts is
+--   weighted by training_level (1.25x for fort-born Domesticated up to 2.40x
+--   for SemiWild): weigh_slave_stress(), below. Paired
 --   with varied vanilla unit_thought_type reactions for breaking rounds,
 --   re-training, adoption, gelding, war/hunting training, slave snatching,
 --   slaughter witnessing, and passing goblin cruelty (plus neutralizing
 --   waterfall bliss for goblins).
+--
+-- HOW DF ITSELF ADDS STRESS (measured 2026-12-04 with pg-misery.lua, 3 free
+-- goblins and 5 slaves over 5400 ticks):
+--   - DF keeps one emotion record per circumstance and refreshes it in
+--     place when the thought repeats (same record, new time); a brand new
+--     record appears only for a circumstance the unit has not had yet.
+--   - Stress does not move when a thought happens. Every 100 ticks (each
+--     unit on its own phase) DF adds about relative_strength / divider * 20
+--     for each active record (SHAKEN rel 50 div 1: +1000; PANIC rel 100:
+--     +2000; lack of a well rel 12 div 8: +20); positive emotions take stress
+--     away (GRATITUDE rel 100 div -4: -500). Some records added nothing
+--     (VENGEFULNESS, one witnessed death); why is not known.
+--   - A record goes quiet (strength 0) about 600 ticks after its last
+--     refresh. DF holds stress at 100000.
+--   Our own thoughts (add_emotion) carry strength 0, so DF adds nothing for
+--   them; their stress is added once, directly.
 -- ==========================================
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
@@ -29,16 +45,14 @@ local CRUEL_FLOOR       = -35000
 local caged_gloat_cd    = {}
 local torment_cd        = {}
 local victim_torment_cd = {}
-local slave_emo_cursor  = {}
-local own_injected_emos = {}
+local stress_seen       = {}   -- [unit id] = slave stress after our last look
 
 -- Called by slavery.stop().
 function reset()
     caged_gloat_cd = {}
     torment_cd = {}
     victim_torment_cd = {}
-    slave_emo_cursor = {}
-    own_injected_emos = {}
+    stress_seen = {}
 end
 
 local function is_goblin_unit(u)
@@ -82,8 +96,7 @@ local function emotion_divider(etype)
 end
 
 function clear_slave_runtime_mood(uid)
-    slave_emo_cursor[uid] = nil
-    own_injected_emos[uid] = nil
+    stress_seen[uid] = nil
     victim_torment_cd[uid] = nil
     uniforms.forget(uid)
     duty.forget(uid)
@@ -110,11 +123,7 @@ function add_emotion(u, emo_name, thought_name, stress_delta, stress_limit, sev,
             year = yr,
             year_tick = yt,
         })
-        if slavery.is_slave(u) then
-            local q = own_injected_emos[u.id]
-            if not q then q = {}; own_injected_emos[u.id] = q end
-            q[#q + 1] = { abs = yr * slavery.TICKS_PER_YEAR + yt, et = et, tt = tt }
-        end
+        local before = p.stress
         if stress_delta and stress_delta ~= 0 then
             if stress_delta > 0 then
                 if not stress_limit or p.stress < stress_limit then
@@ -130,101 +139,43 @@ function add_emotion(u, emo_name, thought_name, stress_delta, stress_limit, sev,
                 end
             end
         end
+        -- Stress we add ourselves is already weighted (scale_slave_stress):
+        -- move the baseline with it so weigh_slave_stress() skips it.
+        if stress_seen[u.id] then
+            stress_seen[u.id] = stress_seen[u.id] + (p.stress - before)
+        end
     end)
     return true
 end
 
-local function consume_own_emotion(uid, abs_t, et, tt)
-    local q = own_injected_emos[uid]
-    if not q or #q == 0 then return false end
-    for i = 1, #q do
-        local item = q[i]
-        if item.abs == abs_t and item.et == et and item.tt == tt then
-            table.remove(q, i)
-            return true
-        end
-    end
-    return false
-end
+-- ---- SLAVE STRESS WEIGHTING ----
+-- Whatever DF itself added to a slave's stress since the last poll is
+-- weighted by training level: the slave gets (multiplier - 1) times DF's own
+-- amount on top, so a tame slave feels each bad thought 1.25 times as hard as
+-- a free goblin and a semi-wild one 2.40 times. DF's amount is read straight
+-- from the stress value (header: DF adds it every 100 ticks from the active
+-- records), so repeats, refreshes and DF's own per-record rules all count
+-- exactly as DF counted them. Relief (stress going down) is left as DF made it.
+-- Replaces the old amplifier, which added a fixed 160-900 per new-looking
+-- record and fired on every refresh of the newest one (U7581, 2026-12-04:
+-- +198 every 20 ticks against DF's +20 every 100 for the same lack of a well).
+local DF_STRESS_MAX = 100000
 
--- Amplifies genuine negative DF thoughts (bad sleep, rain, wounds, hauling
--- corpses, tattered clothes, etc.) weighted by training_level. Skips thoughts
--- we injected ourselves so nothing is double-counted.
-local function amplify_real_negative_thoughts(u)
+local function weigh_slave_stress(u)
     local soul = u.status and u.status.current_soul
     local p = soul and soul.personality
     if not p then return end
-    local emos = p.emotions
-    local n = #emos
-    local cur = slave_emo_cursor[u.id]
-
-    if n == 0 then
-        if not cur then
-            slave_emo_cursor[u.id] = { abs = slavery.now_ticks(), count_at_abs = 0 }
-            own_injected_emos[u.id] = nil
-        end
-        return
-    end
-
-    local last = emos[n - 1]
-    local newest_abs = last.year * slavery.TICKS_PER_YEAR + last.year_tick
-    local newest_count = 0
-    for i = n - 1, 0, -1 do
-        local e = emos[i]
-        if e.year * slavery.TICKS_PER_YEAR + e.year_tick == newest_abs then
-            newest_count = newest_count + 1
-        else
-            break
-        end
-    end
-
-    -- Silent initialization on first sight (load or fresh enslavement).
-    if not cur then
-        slave_emo_cursor[u.id] = { abs = newest_abs, count_at_abs = newest_count }
-        own_injected_emos[u.id] = nil
-        return
-    end
-
-    if newest_abs < cur.abs or (newest_abs == cur.abs and newest_count <= cur.count_at_abs) then
-        return
-    end
-
-    local mult, gap = slave_stress_mult(u)
-    local extra_factor = mult - 1.0
-    local extra_total = 0
-    local same_tick_seen = 0
-
-    for i = n - 1, 0, -1 do
-        local e = emos[i]
-        local e_abs = e.year * slavery.TICKS_PER_YEAR + e.year_tick
-        if e_abs < cur.abs then break end
-        local is_new = (e_abs > cur.abs)
-        if not is_new then
-            same_tick_seen = same_tick_seen + 1
-            if same_tick_seen > (newest_count - cur.count_at_abs) then break end
-            is_new = true
-        end
-        if is_new and not consume_own_emotion(u.id, e_abs, e.type, e.thought) then
-            local div = emotion_divider(e.type)
-            if div > 0 then
-                local base = (div <= 1 and 900) or (div <= 2 and 550) or (div <= 4 and 320) or 160
-                extra_total = extra_total + math.floor(base * extra_factor + 0.5)
-            end
-        end
-    end
-
-    slave_emo_cursor[u.id] = { abs = newest_abs, count_at_abs = newest_count }
-    local q = own_injected_emos[u.id]
-    if q then
-        for i = #q, 1, -1 do
-            if q[i].abs < newest_abs then table.remove(q, i) end
-        end
-    end
-
-    local cap = 35000 + gap * 7000
-    if extra_total > 0 and p.stress < cap then
-        p.stress = math.min(cap, p.stress + extra_total)
-    end
+    local seen = stress_seen[u.id]
+    stress_seen[u.id] = p.stress
+    -- First look (load, or a new slave): only remember where stress stands.
+    if seen == nil then return end
+    local added = p.stress - seen
+    if added <= 0 then return end
+    local mult = slave_stress_mult(u)
+    local extra = math.floor(added * (mult - 1) + 0.5)
+    if extra <= 0 then return end
+    p.stress = math.min(DF_STRESS_MAX, p.stress + extra)
+    stress_seen[u.id] = p.stress
 end
 
 local function nearby_witnesses(x, y, z, radius, exclude_id)
@@ -360,8 +311,8 @@ function update_slave_feelings(u, rec)
     if u.profession == df.profession.BABY then return false end
     local changed = false
 
-    -- 1. Amplify real DF negative thoughts weighted by training_level.
-    amplify_real_negative_thoughts(u)
+    -- 1. Weight DF's own stress by training_level (header, weigh_slave_stress).
+    weigh_slave_stress(u)
 
     -- 2. Re-breaking / training maintenance session completed on an uncaged first-gen slave.
     local cur_rwt = cages.get_revert_timer(u)

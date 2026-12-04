@@ -18,7 +18,8 @@
 --   switches: capture_downed (sapients, default ON) and
 --   capture_downed_beasts (non-sapients >= size_cur 3000 / dog-sized,
 --   default OFF; predators/bosses/large beasts >= 15000 require true
---   incapacitation: unconscious >= 250, paralysis >= 75, or webbed).
+--   incapacitation: unconscious >= 250, webbed 10+ or paralysis 100+,
+--   DF's own thresholds, slavery.is_incapacitated).
 --   DF's animal-hauling labor enum is HAUL_ANIMALS (plural; singular
 --   HAUL_ANIMAL is nil). Standing Orders switches (slaves_snatch,
 --   beasts_snatch) pause HAUL_ANIMALS on excluded workers only while a
@@ -499,9 +500,12 @@ local function is_confirmed_downed(u)
         downed_streak[u.id] = nil
         return false
     end
+    -- Downed past doubt: DF's own incapacitation thresholds (webbed 10+,
+    -- paralysis 100+; slavery.is_incapacitated) with a lasting knockout, or
+    -- a sapient in extreme pain.
     if (u.counters.unconscious or 0) >= 250
-        or (u.counters.webbed or 0) > 0
-        or (u.counters2.paralysis or 0) >= 75
+        or (u.counters.webbed or 0) >= 10
+        or (u.counters2.paralysis or 0) >= 100
         or (slavery.caste_flag(u, 'CAN_LEARN') and not slavery.caste_flag(u, 'NOPAIN')
             and (u.counters.pain or 0) >= 100) then
         downed_streak[u.id] = nil
