@@ -152,11 +152,11 @@ local SWITCHES = {
       goblin_only = true,
       get = function() return slavery.get_capture_downed_beasts() end,
       set = function(on) slavery.set_capture_downed_beasts(on) end },
-    { id = 'slaves_snatch', key = 'CUSTOM_CTRL_V', label = 'Slaves can snatch captives',
+    { id = 'slaves_snatch', key = 'CUSTOM_CTRL_V', label = 'Slaves can snatch prisoners',
       goblin_only = true,
       get = function() return slavery.get_slaves_snatch() end,
       set = function(on) slavery.set_slaves_snatch(on) end },
-    { id = 'beasts_snatch', key = 'CUSTOM_CTRL_B', label = 'Labor beasts can snatch captives',
+    { id = 'beasts_snatch', key = 'CUSTOM_CTRL_B', label = 'Labor beasts can snatch prisoners',
       goblin_only = true,
       get = function() return slavery.get_beasts_snatch() end,
       set = function(on) slavery.set_beasts_snatch(on) end },
@@ -305,7 +305,7 @@ local YES_NO_YELLOW = {
 
 CaptiveMark = defclass(CaptiveMark, overlay.OverlayWidget)
 CaptiveMark.ATTRS{
-    desc = 'Slaughter mark for a caged captive, on its unit sheet.',
+    desc = 'Slaughter mark for a caged prisoner, on its unit sheet.',
     -- In the blank rows below the yellow activity line, above the sheet tabs.
     -- Matches SlaveUnitAction (x = -52, w = 32) so both left edges sit flush.
     default_pos = { x = -52, y = 11 },
@@ -385,7 +385,7 @@ function SlaveUnitAction:init()
             view_id = 'breaking',
             frame = { t = 0, l = 0 },
             key = 'CUSTOM_CTRL_E',
-            label = 'Cancel break-in',
+            label = 'Cancel breaking',
             auto_width = true,
             visible = function()
                 local u = dfhack.gui.getSelectedUnit(true)
@@ -467,7 +467,7 @@ function SlaveUnitAction:init()
         widgets.Label{
             view_id = 'downed_wait',
             frame = { t = 0, l = 0 },
-            text = {{ text = 'Incapacitated (awaiting haul)', pen = COLOR_YELLOW }},
+            text = {{ text = 'Incapacitated', pen = COLOR_YELLOW }},
             visible = function()
                 local u = dfhack.gui.getSelectedUnit(true)
                 return engine_ready() and slavery.can_snatch(u)
@@ -478,7 +478,7 @@ function SlaveUnitAction:init()
         widgets.Label{
             view_id = 'captured',
             frame = { t = 0, l = 0 },
-            text = {{ text = 'Hauling to dungeon', pen = COLOR_YELLOW }},
+            text = {{ text = 'Drag to dungeon', pen = COLOR_YELLOW }},
             visible = function()
                 local u = dfhack.gui.getSelectedUnit(true)
                 return engine_ready() and slavery.can_snatch(u)
@@ -656,10 +656,10 @@ function CaptiveList:init()
     self.total = 0
     self.last_sel_id = nil
     local views = {
-        widgets.Label{ frame = { t = 0, l = 0 }, text = 'Captives in cage:' },
+        widgets.Label{ frame = { t = 0, l = 0 }, text = 'Prisoners in cage:' },
         widgets.Label{
             view_id = 'page_info',
-            frame = { t = 0, l = 18 },
+            frame = { t = 0, l = 19 },
             text = {{ text = function()
                 if self.total <= LIST_ROWS then return '' end
                 local s = (self.page - 1) * LIST_ROWS + 1
@@ -771,7 +771,7 @@ function CaptiveList:init()
         views[#views + 1] = widgets.HotkeyLabel{
             view_id = 'breaking' .. i,
             frame = { t = act_row, l = 19 },
-            label = 'Cancel break-in',
+            label = 'Cancel breaking',
             auto_width = true,
             visible = function()
                 local u = self.captives[i]
@@ -829,7 +829,7 @@ end
 
 LooseCageMarks = defclass(LooseCageMarks, CaptiveList)
 LooseCageMarks.ATTRS{
-    desc = 'Slaughter and enslave controls for captives in a cage item.',
+    desc = 'Slaughter and enslave controls for prisoners in a cage item.',
     -- The text starts at column 96 and the description ends on row 11
     -- (0-based): start on row 13. 46 wide, right edge column 141:
     -- x = -(192 - 141) = -51; row 13 is the 14th from the top: y = 14.
@@ -845,7 +845,7 @@ LooseCageMarks.ATTRS{
 
 BuiltMarks = defclass(BuiltMarks, CaptiveList)
 BuiltMarks.ATTRS{
-    desc = 'Slaughter and enslave controls for captives in a built cage.',
+    desc = 'Slaughter and enslave controls for prisoners in a built cage.',
     -- Under the item row of the sheet's lower half (row 43, 0-based), with
     -- two blank rows: start on row 46, the 47th from the top: y = 47.
     -- Same columns as the loose cage panel: x = -51.
