@@ -87,6 +87,66 @@
 --      sync_combat_train_jobs() cancels any stale in-flight TrainAnimal job
 --      on the tick train_war/train_hunting is toggled so it can't finish
 --      first and clear the player's selection.
+--
+--   6. HISTORICAL FIGURES AND BIRTHS (measured 2026-12-02/12-03, and read
+--      from Dwarf Fortress.exe 53.17: playing_goblins/PG_Disassembly_53.17.md):
+--      Vanilla spawns caravan guards and cavern dwellers at hf = -1 (merchants
+--      get one). DF's birth code promotes the newborn BEFORE it writes the
+--      newborn's Mother / Father ids, then links the baby to the mother's
+--      hist_figure_id as it is at that moment; with an hf = -1 mother the
+--      link is silently skipped and nothing promotes her (U7596: no mother
+--      in Relations). Slaves that already had an hf (U7491, U7494) got native
+--      family links, so our flags do not block it.
+--      The fix is DF's own promotion routine: unit vmethod create_nemesis
+--      (unitst vtable slot 4), with the arguments DF's work animal screen
+--      and adoption use (important 0, inplay 1, just_born false). It builds
+--      the historical figure, nemesis record and IS_NEMESIS ref, sets both
+--      important_historical_figure flags, does nothing if already promoted,
+--      and also promotes the unit's loaded Mother, Father and Spouse.
+--      Confirmed from Lua 2026-12-03: hf -1 -> HF12836 / nemesis 7816,
+--      entity links [member of the unit's civ]. promote_to_histfig() calls
+--      it when a captive starts breaking in, when enslaved, and at load.
+--      Do NOT build historical figures by hand (modtools/create-unit's
+--      createFigure leaves the nemesis record and unit refs incomplete, and
+--      Ancestry walks histfig family links).
+--
+--   7. SPRITES, THE SLAVE LINK, AND THE RAW TRAINABLE FLAGS (read from
+--      Dwarf Fortress.exe 53.17 and measured 2026-12-03; addresses and
+--      details in playing_goblins/PG_Disassembly_53.17.md):
+--      Two DF routines bake the same unit map sprite and list icon
+--      (unit.texpos, sheet_icon_texpos). Each bakes only when they are empty
+--      or flags4.any_texture_must_be_refreshed is set, and the bake clears
+--      that flag, so whichever runs first after a refresh decides the sprite
+--      until the next refresh:
+--        - Map drawing (0x1413AEBF0, picker 0x1406F11D0) first reads the
+--          unit's historical figure. A SLAVE entity link with link_strength
+--          above 0 (or a PRISONER entity link / IMPRISONER hf link) makes the
+--          picker want a layer set keyed to that link AND the profession.
+--          Vanilla graphics have no such layer sets, so it falls back to
+--          LAYER_SET:DEFAULT, the adult body.
+--        - Unit lists and sheet icons (0x1406EFB50, from about a dozen UI
+--          call sites) never pass a link, so they pick by profession:
+--          LAYER_SET:BABY or LAYER_SET:CHILD.
+--      A baby or child with a SLAVE link therefore comes out adult or baby
+--      depending on which routine got to it first. The portrait has its own
+--      picker (0x1401BC220) that falls back to the profession, so it always
+--      shows the baby. Measured on slave babies: link_strength 0 + refresh
+--      gave a baby every time; 100 + refresh gave adult or baby.
+--      The layer-set choice does not depend on CAN_SPEAK, PET, the TRAINABLE
+--      flags or age.
+--      So a baby or child slave gets no SLAVE entity link; poll()'s grow-up
+--      branch adds it, with its history event, once the slave is grown.
+--      reapply_slaves() takes the link off juvenile slaves made by older
+--      versions and has DF redraw them once.
+--      DF's Creatures screen draws its War / Hunting icons only when the
+--      CREATURE RAW has TRAINABLE_WAR / TRAINABLE_HUNTING, PetOwner == -1 and
+--      the unit is not already trained, a child or a baby (0x140379B60); the
+--      unit's own caste_flags are not consulted. So finish_enslave and
+--      apply_slave_runtime_flags write the raw: it brings DF's own buttons
+--      back. DF's training jobs do not need it (Tura war, Ricgo hunt).
+--      Other readers of the raw TRAINABLE bits: migrant / visitor and invasion
+--      arrival, world generation, adventure start, and one interaction that
+--      raises a creature as a war animal.
 -- ==========================================
 
 local repeatUtil = require('repeat-util')
@@ -476,6 +536,9 @@ local function leave_fort_government(hf)
     end
 end
 
+-- Adds our SLAVE entity link (strength 100) with its history event. Not for
+-- babies or children: DF draws a juvenile with a SLAVE link as an adult
+-- (header 7), so callers skip it until poll()'s grow-up branch.
 local function add_slave_link(hf, civ_id)
     if not SlaveLink or has_link(hf, SlaveLink, civ_id) then return end
     local link = SlaveLink:new()
@@ -490,6 +553,29 @@ local function end_slave_link(hf, civ_id)
     if convert_links(hf, civ_id, SlaveLink, FormerSlaveLink) then
         link_event(false, civ_id, hf.id, LINK_TYPE.SLAVE)
     end
+end
+
+-- Takes our SLAVE entity link off a juvenile slave's figure, with a history
+-- event (header 7). Only reapply_slaves() needs it, for juvenile slaves made
+-- by versions that linked them at birth. Returns true if a link was removed.
+local function remove_slave_link(hf, civ_id)
+    if not SlaveLink then return false end
+    local removed = false
+    for k = #hf.entity_links - 1, 0, -1 do
+        local l = hf.entity_links[k]
+        if SlaveLink:is_instance(l) and l.entity_id == civ_id then
+            hf.entity_links:erase(k)
+            l:delete()
+            removed = true
+        end
+    end
+    if removed then link_event(false, civ_id, hf.id, LINK_TYPE.SLAVE) end
+    return removed
+end
+
+-- True for a baby or child.
+local function is_juvenile_unit(u)
+    return u.profession == df.profession.BABY or u.profession == df.profession.CHILD
 end
 
 local function unassign_positions(u)
@@ -520,6 +606,17 @@ local function unassign_positions(u)
         end
         link_event(false, ent.id, hf.id, LINK_TYPE.POSITION, pos.id)
     end
+end
+
+-- Makes u a historical figure through DF's own routine (header 6), so DF
+-- can link her children to her at birth. Returns u's historical figure,
+-- or nil if DF made none. Already promoted units are returned untouched.
+local function promote_to_histfig(u)
+    if u.hist_figure_id < 0 then
+        local ok, err = pcall(function() u:create_nemesis(0, 1, false) end)
+        if not ok then log_error('promote_to_histfig', err) end
+    end
+    return df.historical_figure.find(u.hist_figure_id)
 end
 
 -- ==========================================
@@ -1705,7 +1802,10 @@ local function finish_enslave(u, brec)
     local our_civ = df.global.plotinfo.civ_id
     local key = tostring(u.id)
     local srec = state.snatch_marks[key]
-    local hf = df.historical_figure.find(u.hist_figure_id)
+    -- Promoted while the unit still carries its own civ, so the figure is
+    -- a member of the civ it came from; add_slave_link() below adds ours
+    -- (for a baby or child, not until it grows up: header 7).
+    local hf = promote_to_histfig(u)
 
     local orig_civ = (brec and brec.orig_civ) or u.civ_id
     if orig_civ < 0 and srec and srec.orig_civ and srec.orig_civ >= 0 then
@@ -1796,9 +1896,11 @@ local function finish_enslave(u, brec)
         remove_training_assignment(u.id)
     end
 
+    -- No SLAVE link while a baby or child: poll()'s grow-up branch adds it
+    -- (header 7).
     if hf then
         leave_fort_government(hf)
-        add_slave_link(hf, our_civ)
+        if not is_juvenile then add_slave_link(hf, our_civ) end
     end
 
     local kept_caged = is_baby and (u.flags1.caged or u.flags1.chained)
@@ -1860,7 +1962,9 @@ function enslave(u)
     local our_civ = df.global.plotinfo.civ_id
     local key = tostring(u.id)
     local srec = state.snatch_marks[key]
-    local hf = df.historical_figure.find(u.hist_figure_id)
+    -- Promote at the start of break-in: a pregnant captive can give birth
+    -- in the cage before she is enslaved (header 6).
+    local hf = promote_to_histfig(u)
 
     local orig_civ = u.civ_id
     if orig_civ < 0 and srec and srec.orig_civ and srec.orig_civ >= 0 then
@@ -2802,9 +2906,11 @@ local function register_born_slave(u)
         u.status.labors[df.unit_labor.ANIMALTRAIN] = false
     end
 
+    -- No SLAVE link while a baby or child: poll()'s grow-up branch adds it
+    -- (header 7).
     if hf then
         leave_fort_government(hf)
-        add_slave_link(hf, our_civ)
+        if not juvenile then add_slave_link(hf, our_civ) end
     end
 
     state.freed_ids[key] = nil
@@ -2835,6 +2941,31 @@ local function reapply_slaves()
         elseif dfhack.units.isActive(u) and u.flags1.tame
             and u.civ_id == our_civ and is_trained_level(u.training_level) then
             apply_slave_runtime_flags(u)
+            local juvenile = is_juvenile_unit(u)
+            -- Slaves enslaved before promotion existed (header 6). They now
+            -- carry our civ, so the new figure joins it; take it out of the
+            -- site government and mark it a slave, as finish_enslave() does
+            -- (a baby or child gets its SLAVE link when grown, header 7).
+            if u.hist_figure_id < 0 then
+                local hf = promote_to_histfig(u)
+                if hf then
+                    leave_fort_government(hf)
+                    if not juvenile then add_slave_link(hf, our_civ) end
+                    state.slaves[key].hf = hf.id
+                    changed = true
+                end
+            end
+            -- Juvenile slaves made by older versions carry a SLAVE link from
+            -- birth (header 7). Take it off, make sure the grow-up branch in
+            -- poll() adds it back, and have DF redraw the unit once.
+            if juvenile then
+                local hf = df.historical_figure.find(u.hist_figure_id)
+                if hf and remove_slave_link(hf, our_civ) then
+                    state.slaves[key].was_juvenile = true
+                    u.flags4.any_texture_must_be_refreshed = true
+                    changed = true
+                end
+            end
         end
     end
     for key in pairs(state.breaking) do
@@ -4052,6 +4183,9 @@ local function poll()
                     rec.was_juvenile = false
                     u.profession = df.profession.STANDARD
                     u.profession2 = df.profession.STANDARD
+                    -- Grown: the figure gets its SLAVE link now (header 7).
+                    local grown_hf = df.historical_figure.find(u.hist_figure_id)
+                    if grown_hf then add_slave_link(grown_hf, our_civ) end
                     apply_slave_runtime_flags(u)
                     if not has_labors(u) then
                         dfhack.units.setAutomaticProfessions(u)
