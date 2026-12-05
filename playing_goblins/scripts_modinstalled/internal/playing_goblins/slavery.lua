@@ -81,7 +81,9 @@ POLL_TICKS = 20
 -- ==========================================
 local function default_state()
     return {
-        capture_downed = true,
+        -- Off for a new fort (design 2026-12-05): goblins snatch the downed
+        -- only once the player turns it on in Standing Orders.
+        capture_downed = false,
         capture_downed_beasts = false,
         slaves_snatch = false,
         beasts_snatch = false,
@@ -97,6 +99,10 @@ local function default_state()
         snatch_marks = {},
         -- [tostring(cage_id)] = { dungeon_zone_id, ... } temporarily detached during haul
         detached_cages = {},
+        -- [tostring(unit_id)] = { from = old cage id, zone = borrowed zone id },
+        -- or { chain = chain id } off a chain: a prisoner on its way into the
+        -- dungeon (cages.lua MOVING A PRISONER)
+        moves = {},
         -- [tostring(unit_id)] = true when HAUL_ANIMAL is temporarily paused during a snatch
         suppressed_haul = {},
         -- [tostring(unit_id)] = { labor_idx, ... } paused only while handler fights/hunts/marches
@@ -114,6 +120,9 @@ local function default_state()
         -- [tostring(unit_id)] = true: Release clicked, unit still in the cage
         -- (breaking.release: out on the next game tick; a baby once it is a child)
         releasing = {},
+        -- [tostring(baby unit id)] = its mother's unit id: a baby we hold,
+        -- its Mother id parked here so she cannot take it back (BABY HOLD)
+        baby_holds = {},
         stats = { enslaved = 0, freed = 0, snatched = 0 },
     }
 end
@@ -135,6 +144,7 @@ local function load()
     state.breaking = state.breaking or {}
     state.snatch_marks = state.snatch_marks or {}
     state.detached_cages = state.detached_cages or {}
+    state.moves = state.moves or {}
     state.suppressed_haul = state.suppressed_haul or {}
     state.deployed_labors = state.deployed_labors or {}
     state.freed_ids = state.freed_ids or {}
@@ -144,6 +154,7 @@ local function load()
     state.slave_uniforms = state.slave_uniforms or {}
     state.caged_freed = state.caged_freed or {}
     state.releasing = state.releasing or {}
+    state.baby_holds = state.baby_holds or {}
     state.stats = state.stats or { enslaved = 0, freed = 0, snatched = 0 }
 end
 
@@ -367,6 +378,69 @@ function is_breaking(u)
     return u ~= nil and state.breaking[tostring(u.id)] ~= nil
 end
 
+-- One of the fort's own: a citizen (an insane one too), a DF resident, a
+-- tame creature or one of our slaves, with no visitor flag. Our own civ's
+-- merchants, guards and emissaries carry our civ id too, so the civ alone
+-- cannot tell them apart; their merchant, diplomat or visitor flag does
+-- (pg-visitors, 2026-12-04: every unit of a caravan of our civ and every
+-- fort unit sorted correctly). Snatching takes a fort member quietly
+-- ('own_snatch') and everyone else as an outsider (snatching.set_snatch).
+function is_fort_member(u)
+    if not u or u.civ_id ~= df.global.plotinfo.civ_id then return false end
+    if u.flags1.merchant or u.flags1.diplomat
+        or u.flags2.visitor or u.flags2.visitor_uninvited then
+        return false
+    end
+    return dfhack.units.isCitizen(u, true) or u.flags2.resident
+        or u.flags1.tame or is_slave(u)
+end
+
+-- On its way into the dungeon (cages.move_to_dungeon).
+function is_moving(u)
+    return u ~= nil and state.moves[tostring(u.id)] ~= nil
+end
+
+-- On its way off a chain into a dungeon cage (cages.move_to_dungeon).
+function is_moving_off_chain(u)
+    local mv = u and state.moves[tostring(u.id)]
+    return mv ~= nil and mv.chain ~= nil
+end
+
+-- ==========================================
+-- BABY HOLD
+-- ==========================================
+-- A free mother goes for her infant every tick: any living, non-ghost unit
+-- whose Mother id is hers and that she is not carrying gets her Seek Infant
+-- job, caged or not (Dwarf Fortress.exe 53.17, 0x1409FF910), and that job
+-- takes the baby out of a built cage (pg-baby, 2026-12-05: four snatches,
+-- four babies taken back). So a baby we hold has its Mother id parked in
+-- state.baby_holds and set to -1: she stops looking for it, and puts it
+-- down if she is carrying it (the same function, 0x1409FF4D0). The id goes
+-- back once the baby is no longer held (poll() section 1e).
+-- A baby needs no food or drink only while its own mother carries it
+-- (0x14133CD20 drink, 0x140E4DEE0 food). A held baby is fed in its cage
+-- like any prisoner: DF posts GiveWater and GiveFood for a baby too
+-- (0x1413D14D5), for its Feed Patients/Prisoners workers.
+function hold_baby(b, mother_id)
+    local key = tostring(b.id)
+    if state.baby_holds[key] then return end
+    mother_id = mother_id or b.relationship_ids.Mother
+    if not mother_id or mother_id < 0 then return end
+    state.baby_holds[key] = mother_id
+    b.relationship_ids.Mother = -1
+    -- A Seek Infant job she already has for this baby goes too.
+    local m = df.unit.find(mother_id)
+    local j = m and m.job.current_job
+    if j and j.job_type == df.job_type.SeekInfant then
+        for _, r in ipairs(j.general_refs) do
+            if df.general_ref_unit_infantst:is_instance(r) and r.unit_id == b.id then
+                pcall(dfhack.job.removeJob, j)
+                break
+            end
+        end
+    end
+end
+
 -- Let go and waiting to come out of the cage: Release clicked and the game
 -- not yet run (state.releasing; a baby until it is a child), or a freed baby
 -- waiting to be a child (state.caged_freed).
@@ -394,6 +468,14 @@ function can_enslave(u)
     return u.flags1.caged == true
 end
 
+-- A living sapient prisoner on a chain, not a slave. It can be moved off
+-- the chain into a dungeon cage, where Enslave, slaughter and Release work
+-- (cages.lua CHAINS and MOVING A PRISONER).
+function can_move_off_chain(u)
+    return goblin_fort and is_living_sapient(u) and not is_slave(u)
+        and u.flags1.chained == true
+end
+
 -- Any living uncaged, unchained creature (including own slaves; excluding
 -- fort-owned tame non-sapients, which already have native cage controls).
 function can_snatch(u)
@@ -403,6 +485,8 @@ function can_snatch(u)
     if u.flags1.caged or u.flags1.chained then
         return false
     end
+    -- On its way into a dungeon cage already: no snatch on top of the move.
+    if is_moving(u) then return false end
     local our_civ = df.global.plotinfo.civ_id
     if u.civ_id == our_civ and u.flags1.tame and not caste_flag(u, 'CAN_LEARN') then
         return false
@@ -454,6 +538,7 @@ function release(u) return breaking.release(u) end
 function cancel_release(u) return breaking.cancel_release(u) end
 function set_snatch(u, on) return snatching.set_snatch(u, on) end
 function enslave_block_reason(u) return cages.enslave_block_reason(u) end
+function move_to_dungeon(u) return cages.move_to_dungeon(u) end
 function snatch_block_reason(u) return cages.snatch_block_reason(u) end
 function on_slaughter(u, shop, was_ours) return feelings.on_slaughter(u, shop, was_ours) end
 function list_uniform_options() return uniforms.list_uniform_options() end
@@ -650,6 +735,31 @@ local function poll()
         end
     end
 
+    -- 1e. Baby holds (BABY HOLD): every caged baby is held, and so is one on
+    -- its way to a cage (its snatch mark; snatching.lua BABY WATCH). Any
+    -- other gets its Mother id back. A baby caged by any road is covered,
+    -- saves from before the hold included.
+    for _, b in ipairs(df.global.world.units.active) do
+        if b.flags1.caged and b.profession == df.profession.BABY
+            and b.relationship_ids.Mother >= 0 and not dfhack.units.isDead(b) then
+            hold_baby(b)
+            changed = true
+        end
+    end
+    for key, mid in pairs(state.baby_holds) do
+        local b = df.unit.find(tonumber(key))
+        if not b or dfhack.units.isDead(b) then
+            state.baby_holds[key] = nil
+            changed = true
+        elseif not state.snatch_marks[key]
+            and not (b.flags1.caged and b.profession == df.profession.BABY) then
+            if b.relationship_ids.Mother < 0 then b.relationship_ids.Mother = mid end
+            state.baby_holds[key] = nil
+            changed = true
+        end
+    end
+    snatching.start_baby_watch()
+
     -- 2. Maintain active snatch marks and fire aggro on first outsider grab.
     for key, rec in pairs(state.snatch_marks) do
         local uid = tonumber(key)
@@ -672,6 +782,11 @@ local function poll()
                 end
             end
             snatching.unpacify_captive(u, rec)
+            -- Nothing keeps following a unit we caged: a merchant's pack horse
+            -- left following its caged owner ran in circles beside the cage
+            -- (2026-12-04). Combat captures already cut them loose
+            -- (snatching.subdue_and_assign).
+            cages.detach_followers(u)
             if u.flags1.caged then
                 if is_living_sapient(u) then
                     if u.civ_id ~= our_civ and not u.flags1.tame then
@@ -693,6 +808,10 @@ local function poll()
                     end
                 end
             end
+            -- A mother we cage leaves her baby outside (snatching.take_loose_babies).
+            if u.flags1.caged and is_living_sapient(u) then
+                snatching.take_loose_babies(u)
+            end
             state.stats.snatched = (state.stats.snatched or 0) + 1
             state.snatch_marks[key] = nil
             changed = true
@@ -705,10 +824,11 @@ local function poll()
             -- Only a grab by one of ours counts. A merchant holds its pack
             -- animal's drag link (pg-cagewatch, 2026-12-04: horse U7522
             -- dragger U7521, its merchant), which set off a contest and the
-            -- alarm before a snatcher was anywhere near.
+            -- alarm before a snatcher was anywhere near. A merchant of our
+            -- own civ carries our civ id, so the test is fort membership.
             if drg >= 0 then
                 local holder = df.unit.find(drg)
-                if not holder or holder.civ_id ~= our_civ then drg = -1 end
+                if not holder or not is_fort_member(holder) then drg = -1 end
             end
             local broke_free, break_msg = false, nil
             if drg >= 0 then
@@ -891,6 +1011,9 @@ local function poll()
         end
     end
 
+    -- Moves into the dungeon that have arrived, stalled or let the unit go.
+    if cages.sweep_moves() then changed = true end
+
     -- Re-attach any dungeon cages once their haul finishes, cancels, or vanishes.
     for cid_str in pairs(state.detached_cages) do
         local cid = tonumber(cid_str)
@@ -924,6 +1047,7 @@ end
 
 function stop()
     snatching.stop_combat_watch()
+    snatching.stop_baby_watch()
     repeatUtil.cancel(REPEAT_KEY)
     if dfhack.isMapLoaded() then
         local c1 = snatching.restore_suppressed_haul()

@@ -15,6 +15,11 @@
 --   re-training, adoption, gelding, war/hunting training, slave snatching,
 --   slaughter witnessing, and passing goblin cruelty (plus neutralizing
 --   waterfall bliss for goblins).
+--   Who feels what comes from each unit's own DF personality, never the whole
+--   race, and every thought type is picked by DF's caption for it, so the
+--   line on the panel says what happened (PERSONALITY, below; 2026-12-05).
+--   Temper decides only how a goblin takes suffering; every goblin has the
+--   same goblin upbringing, and every goblin draws relief from its slaves.
 --
 -- HOW DF ITSELF ADDS STRESS (measured 2026-12-04 with pg-misery.lua, 3 free
 -- goblins and 5 slaves over 5400 ticks):
@@ -42,9 +47,12 @@ local uniforms = reqscript('internal/playing_goblins/slavery/uniforms')
 -- Tunables, and runtime caches that reset() clears when the mod stops.
 local FEAR_RADIUS       = 14
 local CRUEL_FLOOR       = -35000
+local SNACK             = 10000  -- hunger_timer a slipped bite takes off (DF counts it up between meals)
 local caged_gloat_cd    = {}
-local torment_cd        = {}
+local torment_cd        = {}   -- [goblin id] = next torment, or next bite for a soft goblin
 local victim_torment_cd = {}
+local fed_cd            = {}   -- [slave id] = when a soft goblin may feed it again
+local served_cd         = {}   -- [goblin id] = when mastery may please it again
 local stress_seen       = {}   -- [unit id] = slave stress after our last look
 
 -- Called by slavery.stop().
@@ -52,6 +60,8 @@ function reset()
     caged_gloat_cd = {}
     torment_cd = {}
     victim_torment_cd = {}
+    fed_cd = {}
+    served_cd = {}
     stress_seen = {}
 end
 
@@ -70,6 +80,108 @@ end
 function is_gelded(u)
     local ok, v = pcall(function() return u.flags3.gelded end)
     return ok and v == true
+end
+
+-- ---- PERSONALITY: WHO FEELS WHAT ----
+-- Facets run 0-100 (DF's bands: 40-60 average, 61-75 high, 76-90 very
+-- high). Goblin raws (vanilla's ranges, kept): CRUELTY 50-100 (median 75),
+-- ALTRUISM 0-50 (median 25), HATE_PROPENSITY 25-100, HUMOR left to DF's
+-- default 0-100.
+-- Temper decides only how a goblin takes suffering. The culture is the same
+-- for every goblin (entity_playing_goblins.txt): SLAVERY and TORTURE_FOR_FUN
+-- ACCEPTABLE, eating sapients a PERSONAL_MATTER, and values POWER 50 (its
+-- highest), HARD_WORK -15, NATURE -30, TRANQUILITY -15. So cages,
+-- enslavement, gelding and butchery are normal life to all of them, and none
+-- gets waterfall bliss (poll_goblin_cruelty).
+--   Cruel (CRUELTY 61 up, most goblins): a slave's suffering is a pleasure,
+--     grim satisfaction over elves or from the very cruel (76 up).
+--   Shrugs (CRUELTY under 61): no thought at it.
+--   Soft (CRUELTY under 61 and ALTRUISM 40 up, both in DF's average band):
+--     an ordinary temper with a goblin upbringing. It keeps DF's own
+--     empathy, never torments, slips loose slaves food, and is uneasy only
+--     when it has to beat a slave itself (breaking, re-training), which goes
+--     against its temper, not its culture. A touch: never past 6000 stress.
+--   Shrugs and soft goblins draw their relief from mastery: resting while a
+--   slave works nearby (POWER over HARD_WORK). So every goblin has relief
+--   from its slaves, the cruel from their suffering, the rest from their
+--   service.
+-- Thought captions are DF's own (df-structures unit_thought_type), e.g.
+-- NearCagedHated "after being near to a [animal] in a cage", GaveBeating
+-- "after punishing somebody with a beating", WitnessDeath "after seeing
+-- somebody die", DiscussProblems "discussing their problems with
+-- [somebody]", Rest "after being able to rest and recuperate",
+-- ReceivedFood "after receiving food", GaveFood "after giving somebody
+-- food".
+local GLOAT_CRUELTY = 61   -- a goblin this cruel enjoys it; below, it shrugs
+local GRIM_CRUELTY  = 76   -- grim satisfaction over any victim, not only elves
+local SOFT_ALTRUISM = 40   -- with cruelty under GLOAT_CRUELTY: a soft goblin
+local FUNNY_HUMOR   = 61   -- a cruel goblin this humorous finds it funny
+local SCORN_HATE    = 76   -- a goblin this hateful, and not cruel, feels scorn
+
+-- One personality facet, 0-100 (50 for a unit with no soul to read).
+local function facet(u, name)
+    local ok, v = pcall(function() return u.status.current_soul.personality.traits[name] end)
+    return (ok and type(v) == 'number') and v or 50
+end
+
+-- A soft goblin: as altruistic as an average person, and no crueller.
+local function is_soft(g)
+    return facet(g, 'ALTRUISM') >= SOFT_ALTRUISM and facet(g, 'CRUELTY') < GLOAT_CRUELTY
+end
+
+-- What a goblin feels at a non-goblin's suffering or fall, or a beating it
+-- gave: nil when it is not cruel enough to enjoy it (then it has no thought
+-- about it at all). An elf's suffering is grim satisfaction to any goblin who
+-- enjoys it.
+local function goblin_pleasure(g, elf)
+    local cruel = facet(g, 'CRUELTY')
+    if cruel < GLOAT_CRUELTY then return nil end
+    if elf or cruel >= GRIM_CRUELTY then return 'GRIM_SATISFACTION' end
+    if facet(g, 'HUMOR') >= FUNNY_HUMOR then return 'AMUSEMENT' end
+    return 'SATISFACTION'
+end
+
+-- A free goblin who sees a non-goblin suffer: pleasure if it is cruel
+-- enough, otherwise no thought (a soft goblin too: to a goblin raised on
+-- slavery, cages, gelding and butchery are normal life). The thought must
+-- be one whose caption is true of what it saw.
+local function goblin_witness(g, elf, thought, sub, relief, sev)
+    local emo = goblin_pleasure(g, elf)
+    if emo then
+        add_emotion(g, emo, thought, -relief, CRUEL_FLOOR, sev, sub)
+    end
+end
+
+-- A free goblin who beat a non-goblin slave itself (breaking round,
+-- re-training): pleasure if it is cruel enough, with thought naming what it
+-- did (GaveBeating, or InteractPet for an owner). A soft goblin is uneased
+-- "after punishing somebody with a beating", a touch (300, never past
+-- 6000). Any other has no thought.
+local function goblin_beat(g, elf, thought, relief, sev)
+    local emo = goblin_pleasure(g, elf)
+    if emo then
+        add_emotion(g, emo, thought, -relief, CRUEL_FLOOR, sev)
+    elseif is_soft(g) then
+        add_emotion(g, 'UNEASINESS', 'GaveBeating', 300, 6000, 0)
+    end
+end
+
+-- A slave's own reaction to what was done to it. Each choice is
+-- { emotion, thought, facet } and fits the event; the pick leans on the
+-- slave's own temper (ANGER_PROPENSITY, VENGEFUL, ANXIETY_PROPENSITY,
+-- DEPRESSION_PROPENSITY) instead of a coin. Returns the chosen entry.
+local function slave_reaction(u, choices)
+    local total, w = 0, {}
+    for i, c in ipairs(choices) do
+        w[i] = facet(u, c[3]) + 10
+        total = total + w[i]
+    end
+    local r = math.random() * total
+    for i, c in ipairs(choices) do
+        r = r - w[i]
+        if r <= 0 then return c end
+    end
+    return choices[#choices]
 end
 
 -- Stress multiplier by training_level: even fort-born Domesticated slaves feel
@@ -98,6 +210,7 @@ end
 function clear_slave_runtime_mood(uid)
     stress_seen[uid] = nil
     victim_torment_cd[uid] = nil
+    fed_cd[uid] = nil
     uniforms.forget(uid)
     duty.forget(uid)
 end
@@ -275,8 +388,8 @@ function feel_enslaved(u, orig_civ)
             if own_goblin then
                 add_emotion(w, 'UNEASINESS', 'NearCaged', 500, 6000, 0, u.race)
             elseif not is_gob then
-                add_emotion(w, is_elf and 'GRIM_SATISFACTION' or 'AMUSEMENT', 'NearCagedHated',
-                    is_elf and -2800 or -1800, CRUEL_FLOOR, is_elf and 2 or 1, u.race)
+                goblin_witness(w, is_elf, 'NearCagedHated', u.race,
+                    is_elf and 2800 or 1800, is_elf and 2 or 1)
             end
         end
     end
@@ -286,18 +399,21 @@ function feel_freed(u)
     add_emotion(u, 'RELIEF', 'JailReleased', -6000, nil, 1)
 end
 
-local function gloat_over_slave_misery(u, radius, base_relief, elf_relief, emo, elf_emo, sev, thought_name)
-    if is_goblin_unit(u) then return end
+-- Bystanders and the owner of a slave who was just gelded or trained for
+-- war: the only caption that fits a bystander is NearCagedHated ("after
+-- being near to a [animal] in a cage"), true only while the slave is
+-- caged, so a loose slave gives them no thought. They used to get
+-- GaveBeating ("after punishing somebody with a beating"), which they had
+-- not done.
+local function gloat_over_slave_misery(u, radius, base_relief, elf_relief, sev)
+    if is_goblin_unit(u) or not u.flags1.caged then return end
     local is_elf = is_elf_unit(u)
     local relief = is_elf and elf_relief or base_relief
-    local em = is_elf and elf_emo or emo
-    local th = thought_name or 'NearCagedHated'
-    local sub = (th == 'NearCagedHated') and u.race or -1
     local x, y, z = dfhack.units.getPosition(u)
     local seen = {}
     for _, w in ipairs(nearby_witnesses(x, y, z, radius, u.id)) do
         if not slavery.is_slave(w) and is_goblin_unit(w) then
-            add_emotion(w, em, th, -relief, CRUEL_FLOOR, sev or 1, sub)
+            goblin_witness(w, is_elf, 'NearCagedHated', u.race, relief, sev or 1)
             seen[w.id] = true
         end
     end
@@ -306,7 +422,7 @@ local function gloat_over_slave_misery(u, radius, base_relief, elf_relief, emo, 
         local o = df.unit.find(owner_id)
         if o and not dfhack.units.isDead(o) and not o.flags1.caged
             and not slavery.is_slave(o) and is_goblin_unit(o) then
-            add_emotion(o, em, th, -relief, CRUEL_FLOOR, sev or 1, sub)
+            goblin_witness(o, is_elf, 'NearCagedHated', u.race, relief, sev or 1)
         end
     end
 end
@@ -328,18 +444,19 @@ function update_slave_feelings(u, rec)
             rec.last_revert_timer = cur_rwt
             local st1, cap1 = scale_slave_stress(u, 1300, 22000)
             local sev = (u.training_level <= df.animal_training_level.Trained) and 1 or 0
-            local pick = math.random(1, 3)
-            local emo = (pick == 1) and 'RESENTMENT' or ((pick == 2) and 'FEAR' or 'ANGER')
-            local th  = (pick == 2) and 'Trauma' or 'GotBeaten'
-            add_emotion(u, emo, th, st1, cap1, sev)
+            local r = slave_reaction(u, {
+                { 'RESENTMENT', 'GotBeaten', 'VENGEFUL' },
+                { 'FEAR',       'Trauma',    'ANXIETY_PROPENSITY' },
+                { 'ANGER',      'GotBeaten', 'ANGER_PROPENSITY' },
+            })
+            add_emotion(u, r[1], r[2], st1, cap1, sev)
             local trainer = find_nearby_trainer(u)
             if trainer and not slavery.is_slave(trainer) and is_goblin_unit(trainer)
                 and not is_goblin_unit(u) then
                 local elf = is_elf_unit(u)
                 local owns = u.relationship_ids and u.relationship_ids.PetOwner == trainer.id
                 local gth = (owns and math.random(1, 2) == 1) and 'InteractPet' or 'GaveBeating'
-                add_emotion(trainer, elf and 'GRIM_SATISFACTION' or 'AMUSEMENT', gth,
-                    elf and -1800 or -1200, CRUEL_FLOOR, elf and 1 or 0)
+                goblin_beat(trainer, elf, gth, elf and 1800 or 1200, elf and 1 or 0)
             end
             changed = true
         elseif cur_rwt < rec.last_revert_timer then
@@ -358,7 +475,7 @@ function update_slave_feelings(u, rec)
         local st2, cap2 = scale_slave_stress(u, 1600, 26000)
         add_emotion(u, 'ANGER', 'Trauma', st1, cap1, 2)
         add_emotion(u, 'MISERY', 'Trauma', st2, cap2, 1)
-        gloat_over_slave_misery(u, FEAR_RADIUS, 1600, 2600, 'AMUSEMENT', 'GRIM_SATISFACTION', 1)
+        gloat_over_slave_misery(u, FEAR_RADIUS, 1600, 2600, 1)
         changed = true
     end
 
@@ -372,7 +489,7 @@ function update_slave_feelings(u, rec)
             or u.profession == df.profession.TRAINED_HUNTER then
             local st1, cap1 = scale_slave_stress(u, 1800, 22000)
             add_emotion(u, 'FEAR', 'Trauma', st1, cap1, 1)
-            gloat_over_slave_misery(u, FEAR_RADIUS, 1100, 1800, 'GRIM_SATISFACTION', 'AMUSEMENT', 1, 'GaveBeating')
+            gloat_over_slave_misery(u, FEAR_RADIUS, 1100, 1800, 1)
         end
         changed = true
     end
@@ -380,13 +497,86 @@ function update_slave_feelings(u, rec)
     return changed
 end
 
--- Replaces waterfall mist bliss for goblins with cruelty near caged non-goblins
--- and active intimidation/torment of passing non-goblin slaves.
+-- ---- A SOFT GOBLIN'S BITE OF FOOD ----
+-- A soft goblin slips a loose slave within reach some food. The slave's
+-- hunger timer drops by SNACK, so the caption is true, and about the stress
+-- a torment would add comes off (down to 0, no further); it feels gratitude
+-- or relief by its own temper. The goblin feels a keeper's fondness for its
+-- stock, not sympathy for an equal, with a little relief. The chance comes
+-- from its ALTRUISM, as a torment's comes from CRUELTY, and torment_cd paces
+-- it (a soft goblin never torments).
+local function slip_food(c, loose_slaves, now, cx, cy, cz)
+    local target = nil
+    for _, sl in ipairs(loose_slaves) do
+        if sl.z == cz and now >= (fed_cd[sl.u.id] or 0)
+            and math.max(math.abs(sl.x - cx), math.abs(sl.y - cy)) <= 3 then
+            target = sl
+            break
+        end
+    end
+    if not target then return end
+    if math.random() < math.min(0.55, facet(c, 'ALTRUISM') / 280) then
+        local su = target.u
+        pcall(function()
+            su.counters2.hunger_timer = math.max(0, su.counters2.hunger_timer - SNACK)
+        end)
+        local st = scale_slave_stress(su, 450)
+        local r = slave_reaction(su, {
+            { 'GRATITUDE', 'ReceivedFood', 'GRATITUDE' },
+            { 'RELIEF',    'ReceivedFood', 'ANXIETY_PROPENSITY' },
+        })
+        add_emotion(su, r[1], r[2], -st, 0, 0)
+        add_emotion(c, 'FONDNESS', 'GaveFood', -400, CRUEL_FLOOR, 0)
+        torment_cd[c.id] = now + math.random(4800, 8400)
+        fed_cd[su.id] = now + math.random(8400, 16800)
+    else
+        torment_cd[c.id] = now + math.random(600, 1200)
+    end
+end
+
+-- ---- MASTERY ----
+-- Job types that are a unit's own needs, not work. By type, since DF's job
+-- classes put GiveFood and GiveWater (feeding prisoners, which is work) in
+-- LifeSupport with Eat and Drink. Any other job a slave holds is work.
+local OWN_NEEDS = {}
+for _, name in ipairs({ 'Eat', 'GetProvisions', 'Drink', 'DrinkItem', 'FillWaterskin',
+    'FillWaterskinItem', 'Sleep', 'SeekInfant', 'GoShopping', 'GoShoppingSpecific',
+    'PickupEquipment', 'StoreOwnedItem', 'CleanSelf', 'Rest' }) do
+    local jt = df.job_type[name]
+    if jt then OWN_NEEDS[jt] = true end
+end
+
+local function is_working(u)
+    local j = u.job.current_job
+    return j ~= nil and not OWN_NEEDS[j.job_type]
+end
+
+-- A goblin who takes no pleasure in suffering (soft or shrugs) and has no
+-- job of its own is pleased to rest while a slave works within 6 tiles:
+-- SATISFACTION, "after being able to rest and recuperate" (PERSONALITY:
+-- POWER over HARD_WORK). Paced like the caged gloat; with no slave at work
+-- near it, it looks again in 600-1200 ticks.
+local function feel_mastery(c, loose_slaves, now, cx, cy, cz)
+    for _, sl in ipairs(loose_slaves) do
+        if sl.z == cz and math.max(math.abs(sl.x - cx), math.abs(sl.y - cy)) <= 6
+            and is_working(sl.u) then
+            add_emotion(c, 'SATISFACTION', 'Rest', -1000, CRUEL_FLOOR, 0)
+            served_cd[c.id] = now + math.random(3600, 6000)
+            return
+        end
+    end
+    served_cd[c.id] = now + math.random(600, 1200)
+end
+
+-- Goblins get no waterfall mist bliss (their culture: NATURE -30,
+-- TRANQUILITY -15). Their relief comes from their slaves instead: a cruel
+-- goblin gloats near caged non-goblins and torments passing non-goblin
+-- slaves, a soft one slips them food, and one who takes no pleasure in
+-- suffering rests while they work (PERSONALITY, above).
 function poll_goblin_cruelty()
     local wf_thought  = df.unit_thought_type.Waterfall
     local indifferent = df.emotion_type.ANYTHING
     local empathy     = df.emotion_type.EMPATHY
-    local amusement   = df.emotion_type.AMUSEMENT
     local now = slavery.now_ticks()
     local caged, loose_slaves = {}, {}
     for _, u in ipairs(df.global.world.units.active) do
@@ -396,8 +586,9 @@ function poll_goblin_cruelty()
                 if u.flags1.caged then
                     caged[#caged + 1] = { x = x, y = y, z = z, race = u.race, elf = is_elf_unit(u) }
                 elseif slavery.is_slave(u) and not slavery.is_unconscious(u)
-                    and u.profession ~= df.profession.BABY
-                    and now >= (victim_torment_cd[u.id] or 0) then
+                    and u.profession ~= df.profession.BABY then
+                    -- Every loose slave: a soft goblin's bite and mastery
+                    -- want them all; the torment loop checks its own pacing.
                     loose_slaves[#loose_slaves + 1] = { u = u, x = x, y = y, z = z, elf = is_elf_unit(u) }
                 end
             end
@@ -411,6 +602,32 @@ function poll_goblin_cruelty()
             and c.profession ~= df.profession.BABY then
             local soul = c.status and c.status.current_soul
             local p = soul and soul.personality
+            -- Temper, read once (a goblin with no soul to read is neither).
+            local soft  = p ~= nil and is_soft(c)
+            local cruel = p ~= nil and facet(c, 'CRUELTY') >= GLOAT_CRUELTY
+            -- DF's own EMPATHY (most often DiscussProblems, "discussing
+            -- their problems with [somebody]") stays only for a soft goblin.
+            -- The rest feel it as their personality does: a cruel goblin is
+            -- amused if it has a sense of humor and pleased if not, a hateful
+            -- one feels scorn, any other feels nothing.
+            -- The flip changes stress as well as the panel line. A record
+            -- stores no divider (df-structures personality_moodst), so DF's
+            -- count every 100 ticks (header) uses the divider of whatever
+            -- emotion the record now holds: EMPATHY -2 (relief), AMUSEMENT
+            -- and PLEASURE -4 (half that relief, what every goblin had when
+            -- all were flipped to amusement), SCORN and nothing 0. CONTEMPT is
+            -- not used: its +4 would turn the relief into stress.
+            local unmoved = nil
+            if p and not soft then
+                if cruel then
+                    unmoved = facet(c, 'HUMOR') >= FUNNY_HUMOR
+                        and df.emotion_type.AMUSEMENT or df.emotion_type.PLEASURE
+                elseif facet(c, 'HATE_PROPENSITY') >= SCORN_HATE then
+                    unmoved = df.emotion_type.SCORN
+                else
+                    unmoved = indifferent
+                end
+            end
             if p then
                 -- Every record is checked for EMPATHY, not only the newest 12:
                 -- DF refreshes an existing record in place when its thought
@@ -428,9 +645,8 @@ function poll_goblin_cruelty()
                             e.type = indifferent
                             e.severity = 0
                             p.stress = p.stress + 600
-                        elseif empathy ~= nil and amusement ~= nil and e.type == empathy then
-                            -- Goblins find others' complaints and problems amusing, not sympathetic.
-                            e.type = amusement
+                        elseif empathy ~= nil and unmoved ~= nil and e.type == empathy then
+                            e.type = unmoved
                         end
                     end
                 end
@@ -449,14 +665,19 @@ function poll_goblin_cruelty()
                             end
                         end
                         if best_cg then
-                            local em = best_cg.elf and 'GRIM_SATISFACTION'
-                                or ((math.random(1, 2) == 1) and 'GRIM_SATISFACTION' or 'AMUSEMENT')
-                            add_emotion(c, em, 'NearCagedHated',
-                                best_cg.elf and -1600 or -1000, CRUEL_FLOOR, best_cg.elf and 1 or 0, best_cg.race)
+                            goblin_witness(c, best_cg.elf, 'NearCagedHated', best_cg.race,
+                                best_cg.elf and 1600 or 1000, best_cg.elf and 1 or 0)
                             caged_gloat_cd[c.id] = now + math.random(3600, 6000)
                         end
                     end
-                    if #loose_slaves > 0 and now >= (torment_cd[c.id] or 0) then
+                    if soft and #loose_slaves > 0 and now >= (torment_cd[c.id] or 0) then
+                        slip_food(c, loose_slaves, now, cx, cy, cz)
+                    end
+                    if not cruel and #loose_slaves > 0 and not c.job.current_job
+                        and now >= (served_cd[c.id] or 0) then
+                        feel_mastery(c, loose_slaves, now, cx, cy, cz)
+                    end
+                    if not soft and #loose_slaves > 0 and now >= (torment_cd[c.id] or 0) then
                         local target = nil
                         for _, sl in ipairs(loose_slaves) do
                             if sl.z == cz and now >= (victim_torment_cd[sl.u.id] or 0)
@@ -481,19 +702,19 @@ function poll_goblin_cruelty()
                                 -- Strictly screenshot-verified vanilla thoughts (2026-12-02).
                                 -- Only emit InteractPet if this goblin actually owns the slave as a pet.
                                 local owns = su.relationship_ids and su.relationship_ids.PetOwner == c.id
-                                local roll = math.random(1, 3)
-                                local semo, sth, gth
-                                if roll == 1 then
-                                    semo, sth, gth = 'ANGER', 'Argument', 'Argument'
-                                elseif roll == 2 then
-                                    semo, sth, gth = 'RESENTMENT', 'Attacked', owns and 'InteractPet' or 'GaveBeating'
-                                else
-                                    semo, sth, gth = 'FEAR', 'GotBeaten', 'GaveBeating'
+                                -- The slave's reaction leans on its own temper;
+                                -- the goblin's thought names what it did.
+                                local r = slave_reaction(su, {
+                                    { 'ANGER',      'Argument',  'ANGER_PROPENSITY', 'Argument' },
+                                    { 'RESENTMENT', 'Attacked',  'VENGEFUL', owns and 'InteractPet' or 'GaveBeating' },
+                                    { 'FEAR',       'GotBeaten', 'ANXIETY_PROPENSITY', 'GaveBeating' },
+                                })
+                                add_emotion(su, r[1], r[2], st, cap, sev)
+                                local gemo = goblin_pleasure(c, target.elf)
+                                if gemo then
+                                    add_emotion(c, gemo, r[4],
+                                        target.elf and -1400 or -900, CRUEL_FLOOR, target.elf and 1 or 0)
                                 end
-                                add_emotion(su, semo, sth, st, cap, sev)
-                                local gemo = target.elf and 'GRIM_SATISFACTION' or 'AMUSEMENT'
-                                add_emotion(c, gemo, gth,
-                                    target.elf and -1400 or -900, CRUEL_FLOOR, target.elf and 1 or 0)
                                 torment_cd[c.id] = now + math.random(4800, 8400)
                                 victim_torment_cd[su.id] = now + math.random(8400, 16800)
                             else
@@ -514,22 +735,24 @@ function on_slaughter(u, shop, was_ours)
     local is_elf = is_elf_unit(u)
     local own_goblin = is_gob and (was_ours or u.civ_id == df.global.plotinfo.civ_id)
     local x, y, z = shop.centerx, shop.centery, shop.z
+    -- WitnessDeath: "after seeing somebody die", which is what they saw (the
+    -- victim is out of its cage at the shop, so NearCagedHated was untrue).
     for _, w in ipairs(nearby_witnesses(x, y, z, FEAR_RADIUS, u.id)) do
         if slavery.is_slave(w) then
             if not is_goblin_unit(w) then
                 local ws, wcap = scale_slave_stress(w, 2000, 22000)
-                add_emotion(w, 'HORROR', 'Trauma', ws, wcap, 2)
+                add_emotion(w, 'HORROR', 'WitnessDeath', ws, wcap, 2)
             elseif own_goblin then
                 local ws, wcap = scale_slave_stress(w, 750, 18000)
-                add_emotion(w, 'UNEASINESS', 'Trauma', ws, wcap, 1)
+                add_emotion(w, 'UNEASINESS', 'WitnessDeath', ws, wcap, 1)
             end
         elseif is_goblin_unit(w) then
             if own_goblin then
                 -- Self-preservation ("could be me next"), not moral outrage over cannibalism.
-                add_emotion(w, 'UNEASINESS', 'Trauma', 600, 8000, 0)
+                add_emotion(w, 'UNEASINESS', 'WitnessDeath', 600, 8000, 0)
             elseif not is_gob then
-                add_emotion(w, is_elf and 'GRIM_SATISFACTION' or 'AMUSEMENT', 'NearCagedHated',
-                    is_elf and -2500 or -1500, CRUEL_FLOOR, is_elf and 2 or 1, u.race)
+                goblin_witness(w, is_elf, 'WitnessDeath', -1,
+                    is_elf and 2500 or 1500, is_elf and 2 or 1)
             end
         end
     end
@@ -537,14 +760,15 @@ end
 
 function feel_breaking_round(u, trainer)
     local st, cap = scale_slave_stress(u, 1400, 24000)
-    local roll = math.random(1, 3)
-    local emo = (roll == 1) and 'FEAR' or ((roll == 2) and 'RESENTMENT' or 'MISERY')
-    local th  = (roll == 3) and 'Trauma' or 'GotBeaten'
-    add_emotion(u, emo, th, st, cap, 1)
+    local r = slave_reaction(u, {
+        { 'FEAR',       'GotBeaten', 'ANXIETY_PROPENSITY' },
+        { 'RESENTMENT', 'GotBeaten', 'VENGEFUL' },
+        { 'MISERY',     'Trauma',    'DEPRESSION_PROPENSITY' },
+    })
+    add_emotion(u, r[1], r[2], st, cap, 1)
     if trainer and not slavery.is_slave(trainer) and is_goblin_unit(trainer)
         and not is_goblin_unit(u) then
         local elf = is_elf_unit(u)
-        add_emotion(trainer, elf and 'GRIM_SATISFACTION' or 'AMUSEMENT', 'GaveBeating',
-            elf and -1800 or -1200, CRUEL_FLOOR, elf and 1 or 0)
+        goblin_beat(trainer, elf, 'GaveBeating', elf and 1800 or 1200, elf and 1 or 0)
     end
 end

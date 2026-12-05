@@ -4,7 +4,8 @@
 -- SLAVERY: CAGES, CHAINS AND COMBAT BREAK-OFF
 -- ==========================================
 -- Cages and dungeon zones, animal training assignments and the reversion
--- timer, release from cages and chains, taking weapons, kill orders,
+-- timer, release from cages and chains, moving a prisoner into the dungeon
+-- (MOVING A PRISONER INTO THE DUNGEON, below), taking weapons, kill orders,
 -- dragging, activities and conflicts, and breaking off combat. Part of
 -- slavery.lua (overview and file list there). Dungeon cages are detached
 -- from their zone while a haul runs (snatching.lua header).
@@ -34,6 +35,32 @@
 --   vanishing.
 --   The red "Prisoner" on DF's cage sheet is DF's own label for a caged
 --   unit of a foreign civ, not a PRISONER link (PG_Disassembly section 13).
+--
+-- CHAINS (read from Dwarf Fortress.exe 53.17, 2026-12-05):
+--   A chained unit is held three ways: the chain's `chained` pointer, a
+--   BUILDING_CHAIN general ref on the unit, and flags1.chained (DF's
+--   ChainAnimal step, 0x140A152FE). DF keeps a chained unit within a tile
+--   of its chain, finding the chain through that ref; a unit flagged
+--   chained with no ref has the flag cleared and walks free (0x1413800A0).
+--   That was the chain that "stretched" on 2026-11-28: the probe set the
+--   pointer and the flag but no ref.
+--   DF's own unchain (0x14137FE10) takes the ref off, clears the chain's
+--   `chained`, cancels Unchain jobs on the chain and clears the flag. It
+--   leaves the chain's `assigned`. DF runs it when a worker picks a unit up
+--   for a CageLargeCreature or ChainAnimal job (0x140A0A92F, 0x140A15078),
+--   so a cage job takes a unit off its chain cleanly, and a cage posts that
+--   job for any unit on its list it can reach, chained or not (cage
+--   vmethod 31, 0x1405816EC). Chains get jobs only from the justice update
+--   (0x1402BD600): it picks a prisoner's restraint, stores it in the
+--   punishment's `chain` (a building id), and posts CageLargeCreature, or
+--   ChainAnimal after setting the chain's `assigned`. It also posts the
+--   ReleaseLargeCreature and UnchainAnimal jobs that let prisoners go.
+--   release_from_chain() does what DF's unchain does, and frees `assigned`.
+--   Seen in play (2026-12-05): DF never brings the cage job for a unit on a
+--   chain inside a dungeon zone; off a chain outside one, it does. Why, in
+--   DF's code, is not pinned down. So a move takes the chain out of its
+--   dungeon zones for the trip, as a snatch does with its cage
+--   (MOVING A PRISONER, below).
 -- ==========================================
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
@@ -66,8 +93,18 @@ local function is_dungeon_zone(b)
     return df.building_civzonest:is_instance(b) and b.type == df.civzone_type.Dungeon
 end
 
+-- A cage holding a dungeon zone only for a move (MOVING A PRISONER INTO THE
+-- DUNGEON) is not a dungeon cage to us: no Enslave from it, no snatch to it.
+local function lends_zone(cage_id)
+    for _, mv in pairs(slavery.state.moves) do
+        if mv.from == cage_id then return true end
+    end
+    return false
+end
+
 function is_in_dungeon(cage)
     if slavery.state.detached_cages[tostring(cage.id)] then return true end
+    if lends_zone(cage.id) then return false end
     for _, r in ipairs(cage.relations) do
         if is_dungeon_zone(r) then return true end
     end
@@ -372,6 +409,253 @@ function snatch_block_reason(u)
     return nil
 end
 
+-- ==========================================
+-- MOVING A PRISONER INTO THE DUNGEON
+-- ==========================================
+-- DF moves a caged unit between built cages with the new cage's own
+-- CageLargeCreature job: a worker takes it out of the old cage and walks it
+-- to the new one. DF's cage menu takes it off the old cage's list first
+-- (pg-cagewatch, 2026-12-05: U7524, from a dungeon cage to one outside it).
+-- That menu lists no dungeon cage, so nothing brought a prisoner back.
+-- move_to_dungeon() sets up the move DF made: the new dungeon cage is
+-- detached from its zone, as for a snatch, so DF posts the job, and the old
+-- cage borrows a dungeon zone for the trip, so DF posts no Release for the
+-- unit it took off the list (DF posts none for a dungeon cage; CAGES AND
+-- RELEASE, above). sweep_moves() hands the zone back once the unit is caged
+-- elsewhere, or puts the unit back on its old cage's list if no worker ever
+-- took it.
+-- A chained prisoner moves the same way: the dungeon cage's job takes it
+-- off the chain at pickup (CHAINS, above). Its chain leaves any dungeon
+-- zone for the trip, or no job comes. When the move ends, end_chain_move()
+-- puts the chain back in its zones; if the prisoner is caged, it also
+-- frees the chain's `assigned` and points the prisoner's punishment at the
+-- cage, so justice does not fetch it back.
+-- state.moves: [tostring(unit id)] = { from = old cage id, zone = zone id },
+-- or { chain = chain id, zones = { dungeon zone ids } } for a move off a
+-- chain
+
+local function first_dungeon_zone()
+    for _, b in ipairs(df.global.world.buildings.all) do
+        if is_dungeon_zone(b) then return b end
+    end
+end
+
+local function holder_cage_of(u)
+    local item = dfhack.units.getContainer(u)
+    local b = item and dfhack.items.getHolderBuilding(item)
+    if b and df.building_cagest:is_instance(b) then return b end
+end
+
+-- The built chain holding u (its `chained` pointer), if any.
+local function chain_of(u)
+    for _, b in ipairs(df.global.world.buildings.other.CHAIN) do
+        if b.chained == u then return b end
+    end
+end
+
+-- Takes a chain out of its dungeon zones for a move: each zone comes off
+-- the chain's relations and the chain off the zone's buildings, as for a
+-- cage (detach_dungeon_zones). Returns the zone ids for rejoin_zones().
+local function detach_chain(chain)
+    local zids = {}
+    for i = #chain.relations - 1, 0, -1 do
+        local r = chain.relations[i]
+        if is_dungeon_zone(r) then
+            zids[#zids + 1] = r.id
+            chain.relations:erase(i)
+            for j = #r.contained_buildings - 1, 0, -1 do
+                if r.contained_buildings[j].id == chain.id then
+                    r.contained_buildings:erase(j)
+                end
+            end
+        end
+    end
+    return zids
+end
+
+-- Puts a building back in the dungeon zones it was taken out of, skipping
+-- a zone or building that is gone and any link already there.
+local function rejoin_zones(bld_id, zids)
+    local b = df.building.find(bld_id)
+    if not b then return end
+    for _, zid in ipairs(zids or {}) do
+        local z = df.building.find(zid)
+        if z and is_dungeon_zone(z) then
+            local has_rel = false
+            for _, r in ipairs(b.relations) do
+                if r.id == zid then has_rel = true; break end
+            end
+            if not has_rel then b.relations:insert('#', z) end
+            local has_b = false
+            for _, cb in ipairs(z.contained_buildings) do
+                if cb.id == b.id then has_b = true; break end
+            end
+            if not has_b then z.contained_buildings:insert('#', b) end
+        end
+    end
+end
+
+local function return_zone(cage_id, zone_id)
+    local cage = df.building.find(cage_id)
+    local zone = df.building.find(zone_id)
+    if cage then
+        for i = #cage.relations - 1, 0, -1 do
+            if cage.relations[i].id == zone_id then cage.relations:erase(i) end
+        end
+    end
+    if zone then
+        for i = #zone.contained_buildings - 1, 0, -1 do
+            if zone.contained_buildings[i].id == cage_id then
+                zone.contained_buildings:erase(i)
+            end
+        end
+    end
+end
+
+-- Nil when u can be moved into the dungeon; otherwise a reason code. A
+-- chained prisoner goes to a dungeon cage wherever its chain is.
+function move_block_reason(u)
+    if u and u.flags1.chained then
+        if slavery.state.moves[tostring(u.id)] then return 'moving' end
+        if not chain_of(u) then return 'loose_chain' end
+        if not has_dungeon_zone() then return 'no_dungeon' end
+        if not find_free_cage(u) then return 'no_cage' end
+        return nil
+    end
+    if not u or not u.flags1.caged then return 'not_caged' end
+    if slavery.state.moves[tostring(u.id)] then return 'moving' end
+    local old = holder_cage_of(u)
+    if not old then return 'loose_cage' end
+    if is_in_dungeon(old) then return 'in_dungeon' end
+    if not has_dungeon_zone() then return 'no_dungeon' end
+    if not find_free_cage(u) then return 'no_cage' end
+    return nil
+end
+
+function move_to_dungeon(u)
+    local reason = move_block_reason(u)
+    local name = u and slavery.unit_name(u) or 'Prisoner'
+    if reason == 'moving' then
+        slavery.announce(name .. ' is already on the way to the dungeon.', COLOR_YELLOW)
+        return false
+    elseif reason == 'loose_cage' then
+        slavery.announce('Build the cage holding ' .. name .. ' to move it.', COLOR_LIGHTRED)
+        return false
+    elseif reason == 'no_dungeon' then
+        slavery.announce('Designate a dungeon zone to move prisoners into.', COLOR_LIGHTRED)
+        return false
+    elseif reason == 'no_cage' then
+        slavery.announce('No reachable empty built cage in a dungeon for ' .. name .. '.', COLOR_LIGHTRED)
+        return false
+    elseif reason == 'loose_chain' then
+        slavery.announce(name .. ' is not held by a built chain.', COLOR_LIGHTRED)
+        return false
+    elseif reason then
+        return false
+    end
+    if u.flags1.chained then
+        -- The cage's own job takes it off the chain (CHAINS, above), once
+        -- the chain is out of the dungeon.
+        local chain = chain_of(u)
+        slavery.state.moves[tostring(u.id)] = { chain = chain.id, zones = detach_chain(chain) }
+        assign_to_cage(find_free_cage(u), u.id)
+        slavery.announce('Moving ' .. name .. ' off the chain to a dungeon cage.', COLOR_YELLOW)
+        slavery.save()
+        return true
+    end
+    local old = holder_cage_of(u)
+    local new = find_free_cage(u)
+    local zone = first_dungeon_zone()
+    -- The zone goes on before the unit comes off the old cage's list, so DF
+    -- never sees an unlisted unit in a cage outside the dungeon.
+    old.relations:insert('#', zone)
+    zone.contained_buildings:insert('#', old)
+    for i = #old.assigned_units - 1, 0, -1 do
+        if old.assigned_units[i] == u.id then old.assigned_units:erase(i) end
+    end
+    slavery.state.moves[tostring(u.id)] = { from = old.id, zone = zone.id }
+    assign_to_cage(new, u.id)
+    slavery.announce('Moving ' .. name .. ' to the dungeon.', COLOR_YELLOW)
+    slavery.save()
+    return true
+end
+
+-- A move off a chain ends once the unit is caged (or gone). DF's pickup has
+-- already taken it off the chain; release_from_chain() then frees the
+-- chain's `assigned`, and the prisoner's punishment is pointed at its cage,
+-- so neither brings it back to the chain. The move also ends while the unit
+-- is still chained with no cage waiting for it, or loose with none
+-- (dropped on the way). However it ends, the chain goes back in its
+-- dungeon zones. True when the move ended.
+local function end_chain_move(u, mv)
+    local done = false
+    if not u or dfhack.units.isDead(u) then
+        done = true
+    elseif u.flags1.caged then
+        release_from_chain(u)
+        local holder = holder_cage_of(u)
+        if holder then
+            pcall(function()
+                for _, p in ipairs(df.global.plotinfo.punishments) do
+                    if p.criminal == u.id and p.chain == mv.chain then p.chain = holder.id end
+                end
+            end)
+        end
+        done = true
+    elseif u.flags1.chained then
+        -- A move begun before chains left the dungeon has no zones saved:
+        -- take the chain out now so the job comes, and save at once, or a
+        -- reload would find the chain already out and lose its zones.
+        if mv.zones == nil then
+            local chain = chain_of(u)
+            mv.zones = chain and detach_chain(chain) or {}
+            slavery.save()
+        end
+        done = assigned_cage_of(u.id) == nil
+    elseif not assigned_cage_of(u.id) then
+        release_from_chain(u)
+        slavery.announce(slavery.unit_name(u) .. ' was dropped on the way to the cage.', COLOR_LIGHTRED)
+        done = true
+    end
+    if done then rejoin_zones(mv.chain, mv.zones) end
+    return done
+end
+
+-- Poll: ends a move once the unit is caged somewhere else (or gone), or
+-- when it still sits in the old cage with no cage's job waiting for it.
+-- Moves off a chain end by end_chain_move(). True when anything changed.
+function sweep_moves()
+    local changed = false
+    for key, mv in pairs(slavery.state.moves) do
+        if mv.chain and end_chain_move(df.unit.find(tonumber(key)), mv) then
+            slavery.state.moves[key] = nil
+            changed = true
+        end
+    end
+    for key, mv in pairs(slavery.state.moves) do
+        local u = df.unit.find(tonumber(key))
+        local holder = (u and u.flags1.caged) and holder_cage_of(u) or nil
+        local arrived = not u or dfhack.units.isDead(u)
+            or (holder ~= nil and holder.id ~= mv.from)
+        local stalled = holder ~= nil and holder.id == mv.from
+            and not assigned_cage_of(u.id)
+        -- Let out on the way (Release, a struggle): nothing left to move.
+        local loose = u ~= nil and not u.flags1.caged and not assigned_cage_of(u.id)
+        if not mv.chain and (arrived or stalled or loose) then
+            if stalled then
+                -- Back on its own cage's list before the zone goes, or DF
+                -- posts a Release for it.
+                local old = df.building.find(mv.from)
+                if old then old.assigned_units:insert('#', u.id) end
+            end
+            return_zone(mv.from, mv.zone)
+            slavery.state.moves[key] = nil
+            changed = true
+        end
+    end
+    return changed
+end
+
 function release_from_cage(u)
     local cage = dfhack.units.getContainer(u)
     local x, y, z
@@ -405,9 +689,30 @@ function release_from_cage(u)
     if x then dfhack.units.teleport(u, xyz2pos(x, y, z)) end
 end
 
+-- Takes u off any chain the way DF's own unchain does (CHAINS, above): the
+-- BUILDING_CHAIN ref comes off the unit, the chain's `chained` is cleared
+-- and its pending Unchain jobs cancelled, then the flag. The chain's
+-- `assigned` is cleared too, so nothing brings the unit back to it. Safe on
+-- a unit DF has already unchained: it only clears what is left.
 function release_from_chain(u)
+    for i = #u.general_refs - 1, 0, -1 do
+        local r = u.general_refs[i]
+        if df.general_ref_building_chainst:is_instance(r) then
+            u.general_refs:erase(i)
+            r:delete()
+        end
+    end
     for _, b in ipairs(df.global.world.buildings.other.CHAIN) do
-        if b.chained == u then b.chained = nil end
+        if b.chained == u then
+            b.chained = nil
+            for i = #b.jobs - 1, 0, -1 do
+                local j = b.jobs[i]
+                if j and (j.job_type == df.job_type.UnchainAnimal
+                    or j.job_type == df.job_type.UnchainPet) then
+                    pcall(dfhack.job.removeJob, j)
+                end
+            end
+        end
         if b.assigned == u then b.assigned = nil end
     end
     u.flags1.chained = false

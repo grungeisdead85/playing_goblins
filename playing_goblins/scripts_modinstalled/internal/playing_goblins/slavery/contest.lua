@@ -9,7 +9,8 @@
 --
 -- HELPLESS (no grab contest, no escape rolls while it lasts):
 --   is_helpless_for_snatch(), the list tested in play (2026-12-01/12-02):
---   babies and children; out cold, any web, paralysis 75+, asleep; and,
+--   babies and children (a baby's mother fights for it instead: MOTHER
+--   CONTEST, below); out cold, any web, paralysis 75+, asleep; and,
 --   for all but predators, bosses and large beasts, pain 75+, nausea or
 --   dizziness, no working legs, no working hands, blood at 65% or less, or
 --   a patient DF keeps in bed. The trauma tests came from play: a downed
@@ -421,6 +422,34 @@ function snatch_escape_succeeds(snatcher, victim)
     struggle_exertion(victim)
     if chance <= 0 then return false end
     return math.random() < chance
+end
+
+-- ==========================================
+-- MOTHER CONTEST
+-- ==========================================
+-- A baby cannot fight, but its mother can. When a snatcher takes a baby, a
+-- mother close enough to fight for it (MOTHER_REACH tiles, same level) is
+-- the one the snatcher has to beat, with the same grab roll as a grab on
+-- her; a helpless mother loses it. Settled once per snatch by snatching.lua
+-- (BABY WATCH). Returns the mother when she was there to fight (nil when
+-- not), and true when the snatcher wins.
+MOTHER_REACH = 3
+
+function mother_contest(snatcher, baby)
+    local mid = baby.relationship_ids.Mother
+    local m = (mid and mid >= 0) and df.unit.find(mid) or nil
+    if not m or dfhack.units.isDead(m) or not dfhack.units.isActive(m)
+        or m.flags1.caged or m.flags1.chained then
+        return nil, true
+    end
+    local bx, by, bz = dfhack.units.getPosition(baby)
+    local mx, my, mz = dfhack.units.getPosition(m)
+    if not bx or not mx or mz ~= bz
+        or math.max(math.abs(mx - bx), math.abs(my - by)) > MOTHER_REACH then
+        return nil, true
+    end
+    if is_helpless_for_snatch(m) then return m, true end
+    return m, snatch_grab_succeeds(snatcher, m)
 end
 
 -- For instruments (pg-contest.lua): one unit's contest strength in pieces,

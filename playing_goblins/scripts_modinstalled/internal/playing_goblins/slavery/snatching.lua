@@ -24,6 +24,24 @@
 --   HAUL_ANIMAL is nil). Standing Orders switches (slaves_snatch,
 --   beasts_snatch) pause HAUL_ANIMALS on excluded workers only while a
 --   snatch is active and restore it once snatches clear.
+--
+-- OUR OWN CIV'S VISITORS (2026-12-05):
+--   A snatch is quiet ('own_snatch') only for a fort member
+--   (slavery.is_fort_member). Our own civ's merchants, guards and emissaries
+--   are outsiders like any other: the grab contest, the alarm (which rouses
+--   their party, never the fort), their merchant and visitor flags cleared
+--   at the grab so DF's caging step does not drive them mad, and capture
+--   when downed. Before this they went in 'own_snatch' and went mad in the
+--   cage (pg-cagewatch, 2026-12-04: U7593 Raving, U7595 Berserk).
+--
+-- BABIES (2026-12-05):
+--   A baby's mother fights the snatcher for it (contest.mother_contest),
+--   settled every tick by the BABY WATCH below, since DF hands a grabbed
+--   baby back and forth between snatcher and mother each tick. Once ours,
+--   the baby is held (slavery.lua BABY HOLD) so its mother cannot fetch it
+--   from the cage. A mother we cage drops her baby at the grab and cannot
+--   fetch it from her cage, so the baby is taken to a dungeon cage of its
+--   own (take_loose_babies).
 -- ==========================================
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
@@ -67,8 +85,10 @@ local function same_civ_nearby(u, civ_id, radius, z_band)
     if not ux then return out end
     local upos = xyz2pos(ux, uy, uz)
     for _, other in ipairs(df.global.world.units.active) do
+        -- A fort member is never a witness: our civ's visitors share our civ id.
         if other.id ~= u.id and other.civ_id == civ_id
             and slavery.is_living_sapient(other) and not slavery.is_slave(other)
+            and not slavery.is_fort_member(other)
             and not other.flags1.caged and not other.flags1.chained
             and not slavery.is_vulnerable(other) then
             local ox, oy, oz = dfhack.units.getPosition(other)
@@ -114,11 +134,12 @@ function snatch_contact(u, rec)
 end
 
 -- In our hands already: dragged by one of ours (a snatch whose grab is won).
-local function held_by_us(u, our_civ)
+-- One of ours is a fort member: a merchant of our civ drags its pack animal.
+local function held_by_us(u)
     local drg = (u.relationship_ids and u.relationship_ids.Dragger) or -1
     if drg < 0 then return false end
     local h = df.unit.find(drg)
-    return h ~= nil and h.civ_id == our_civ
+    return h ~= nil and slavery.is_fort_member(h)
 end
 
 -- Flips every other living awake outsider of civ_id on the map hostile, and
@@ -126,15 +147,16 @@ end
 -- Anyone one of ours is already dragging is left be: turning them hostile
 -- cancelled their snatch and set them loose with no "broke free"
 -- (2026-12-04: a merchant being hauled went free when his horse was grabbed).
+-- For our own civ only its visitors are roused: a fort member never turns.
 local function aggro_civ_on_map(civ_id, snatched_id)
-    local our_civ = df.global.plotinfo.civ_id
-    if not civ_id or civ_id < 0 or civ_id == our_civ then return 0 end
+    if not civ_id or civ_id < 0 then return 0 end
     local n = 0
     for _, other in ipairs(df.global.world.units.active) do
         if other.id ~= snatched_id and other.civ_id == civ_id
             and slavery.is_living_sapient(other) and not slavery.is_slave(other)
+            and not slavery.is_fort_member(other)
             and not other.flags1.caged and not other.flags1.chained
-            and not slavery.is_downed(other) and not held_by_us(other, our_civ) then
+            and not slavery.is_downed(other) and not held_by_us(other) then
             provoke_hostile(other)
             local okey = tostring(other.id)
             local orec = slavery.state.snatch_marks[okey]
@@ -152,8 +174,8 @@ local function aggro_civ_on_map(civ_id, snatched_id)
 end
 
 function has_active_snatcher(u, rec)
-    local our_civ = df.global.plotinfo.civ_id
-    if u.following and u.following.civ_id == our_civ
+    -- A visitor of our civ may follow its own party: only a fort member counts.
+    if u.following and slavery.is_fort_member(u.following)
         and not dfhack.units.isDead(u.following) then
         return true
     end
@@ -184,8 +206,9 @@ function on_outsider_snatched(u, rec)
     -- This is also why a snatched outsider merchant does not go mad in the
     -- cage: DF's own caging step (0x14137f650) sends a caged merchant or
     -- diplomat insane (flags1 bits 6 and 11, read from the exe 2026-12-04),
-    -- and these flags are gone by then. A visitor of our own civ, snatched in
-    -- 'own_snatch' mode (set_snatch), keeps them, so DF's madness takes it.
+    -- and these flags are gone by then. Our own civ's visitors come through
+    -- here too (set_snatch); only fort members go in 'own_snatch', and a fort
+    -- member is never a merchant or diplomat.
     u.flags1.merchant = false
     u.flags1.diplomat = false
     u.flags2.visitor = false
@@ -469,8 +492,10 @@ function set_snatch(u, on)
         return false, 'No reachable empty built cage in a dungeon (chains not used).'
     end
 
-    -- Own citizens/residents: drag straight to the cage without aggroing the fort.
-    if u.civ_id == our_civ then
+    -- The fort's own (citizens, residents, slaves, tame creatures): drag
+    -- straight to the cage without aggroing the fort. Our civ's merchants and
+    -- visitors are not the fort's own and go as outsiders, below.
+    if slavery.is_fort_member(u) then
         slavery.state.snatch_marks[key] = {
             mode = 'own_snatch',
             explicit = true,
@@ -482,6 +507,7 @@ function set_snatch(u, on)
         cages.assign_to_cage(cage, u.id)
         slavery.announce('Hauling ' .. slavery.unit_name(u) .. ' to the cages.', COLOR_YELLOW)
         slavery.save()
+        start_baby_watch()
         return true
     end
 
@@ -498,7 +524,135 @@ function set_snatch(u, on)
     cages.assign_to_cage(cage, u.id)
     slavery.announce('Sending a snatcher for ' .. slavery.unit_name(u) .. '.', COLOR_YELLOW)
     slavery.save()
+    start_baby_watch()
     return true
+end
+
+-- ==========================================
+-- BABIES: THE MOTHER CONTEST AND LOOSE BABIES
+-- ==========================================
+-- DF hands a grabbed baby back and forth every tick: the snatcher's
+-- CageLargeCreature job drags it, the mother's Seek Infant job takes it
+-- back the next tick, and so on to the cage, where she takes it out
+-- (pg-baby, 2026-12-05). The 20-tick poll can miss every grab of a short
+-- haul, so while any marked baby is on the map this watch runs every tick
+-- and settles the mother contest on the first tick one of ours holds it.
+local BABY_REPEAT_KEY = 'playing_goblins_slavery_babies'
+local baby_watching = false
+
+-- One pass. True while a marked baby still waits for its contest, so the
+-- watch keeps running; it stops once every one is settled or caged.
+local function watch_babies()
+    local any, changed = false, false
+    for key, rec in pairs(slavery.state.snatch_marks) do
+        local b = df.unit.find(tonumber(key))
+        if b and b.profession == df.profession.BABY and not dfhack.units.isDead(b)
+            and not rec.mother_checked and not b.flags1.caged then
+            any = true
+            local drg = b.relationship_ids.Dragger
+            local snatcher = drg >= 0 and df.unit.find(drg) or nil
+            if snatcher and slavery.is_fort_member(snatcher) then
+                rec.mother_checked = true
+                rec.grab_checked = true
+                changed = true
+                local mother, won = contest.mother_contest(snatcher, b)
+                if won then
+                    slavery.hold_baby(b)
+                    if mother then
+                        slavery.announce(('%s tore %s from %s.'):format(slavery.unit_name(snatcher),
+                            slavery.unit_name(b), slavery.unit_name(mother)), COLOR_YELLOW)
+                    end
+                else
+                    -- She keeps it: the snatch ends here, and an outsider's
+                    -- party hears of it as for any outsider grab.
+                    if rec.mode == 'snatching' and not rec.alerted then
+                        on_outsider_snatched(b, rec)
+                    end
+                    cages.unlink_dragger(b, false)
+                    unpacify_captive(b, rec)
+                    cages.unassign_from_cages(b.id)
+                    slavery.state.snatch_marks[key] = nil
+                    slavery.announce(('%s fought off %s and kept %s!'):format(slavery.unit_name(mother),
+                        slavery.unit_name(snatcher), slavery.unit_name(b)), COLOR_LIGHTRED)
+                end
+            end
+        end
+    end
+    if changed then
+        sync_snatch_haul_suppression()
+        slavery.save()
+    end
+    return any
+end
+
+function stop_baby_watch()
+    if baby_watching then
+        repeatUtil.cancel(BABY_REPEAT_KEY)
+        baby_watching = false
+    end
+end
+
+-- Started by set_snatch, take_loose_babies and every poll; returns at once
+-- when it already runs or no baby is marked.
+function start_baby_watch()
+    if baby_watching or not slavery.goblin_fort then return end
+    if not watch_babies() then return end
+    baby_watching = true
+    repeatUtil.scheduleEvery(BABY_REPEAT_KEY, 1, 'ticks', function()
+        local ok, err = xpcall(function()
+            if not slavery.goblin_fort or not dfhack.isMapLoaded() or not watch_babies() then
+                stop_baby_watch()
+            end
+        end, debug.traceback)
+        if not ok then
+            slavery.log_error('baby_watch', err)
+            stop_baby_watch()
+        end
+    end)
+end
+
+-- A mother we cage leaves her baby behind: DF drops it at the grab, and a
+-- caged mother cannot fetch it (pg-cagewatch, 2026-12-05: U7668 left
+-- outside U7521's cage while her Seek Infant job sat waiting). A baby she
+-- is not carrying needs food and drink like a prisoner (slavery.lua BABY
+-- HOLD), and left loose it is nobody's: each one is marked for a dungeon
+-- cage of its own, as a snatch, and held there until it grows. With no free
+-- cage the mark waits for one (poll() section 2 assigns it), and the player
+-- is told.
+function take_loose_babies(mother)
+    local n = 0
+    for _, b in ipairs(df.global.world.units.active) do
+        local key = tostring(b.id)
+        if b.profession == df.profession.BABY and b.relationship_ids.Mother == mother.id
+            and not dfhack.units.isDead(b) and not b.flags1.caged
+            and not slavery.state.snatch_marks[key] then
+            local cage = cages.find_free_cage(b)
+            slavery.state.snatch_marks[key] = {
+                mode = slavery.is_fort_member(b) and 'own_snatch' or 'snatching',
+                explicit = true,
+                cage_id = cage and cage.id or -1,
+                aggro_civ = b.civ_id,
+                orig_civ = b.civ_id,
+                -- Her capture already raised any alarm.
+                alerted = true,
+            }
+            if cage then
+                cages.assign_to_cage(cage, b.id)
+                slavery.announce(('%s is taken to the cages after %s.'):format(
+                    slavery.unit_name(b), slavery.unit_name(mother)), COLOR_YELLOW)
+            else
+                slavery.announce(('No free dungeon cage for %s, left without %s.'):format(
+                    slavery.unit_name(b), slavery.unit_name(mother)), COLOR_LIGHTRED)
+            end
+            n = n + 1
+        end
+    end
+    if n > 0 then
+        sync_snatch_haul_suppression()
+        slavery.save()
+        start_baby_watch()
+    end
+    return n
 end
 
 -- ==========================================
@@ -565,7 +719,9 @@ function stop_combat_watch()
     end
 end
 
-local function collect_active_combat_ids(our_civ)
+-- fort_units: the fort's own (slavery.is_fort_member), not every unit of our
+-- civ: a hostile visitor of our civ is a target, never one of ours.
+local function collect_active_combat_ids()
     local targets, fort_units = {}, {}
     for _, sq in ipairs(df.global.world.squads.all) do
         for _, ord in ipairs(sq.orders) do
@@ -582,7 +738,7 @@ local function collect_active_combat_ids(our_civ)
         end
     end
     for _, u in ipairs(df.global.world.units.active) do
-        if u.civ_id == our_civ and not dfhack.units.isDead(u) then
+        if slavery.is_fort_member(u) and not dfhack.units.isDead(u) then
             fort_units[u.id] = true
             local opp = u.opponent and u.opponent.unit_id or -1
             if opp >= 0 then targets[opp] = true end
@@ -598,13 +754,12 @@ function check_downed_hostiles(reserved)
         return false, false
     end
     reserved = reserved or {}
-    local our_civ = df.global.plotinfo.civ_id
-    local combat_ids, fort_units = collect_active_combat_ids(our_civ)
+    local combat_ids, fort_units = collect_active_combat_ids()
     local list, captured = {}, false
     local any_cage = has_any_empty_cage()
     for _, u in ipairs(df.global.world.units.active) do
         if not dfhack.units.isDead(u) and not u.flags1.caged and not u.flags1.chained
-            and u.civ_id ~= our_civ and not slavery.is_slave(u)
+            and not slavery.is_fort_member(u) and not slavery.is_slave(u)
             and not slavery.state.snatch_marks[tostring(u.id)]
             and auto_capture_eligible(u) then
             local opp = u.opponent and u.opponent.unit_id or -1
@@ -636,13 +791,12 @@ local function tick_cached_hostiles()
         return false, false
     end
     local any_cage = has_any_empty_cage()
-    local our_civ = df.global.plotinfo.civ_id
     local now = df.global.cur_year_tick
     local alive, captured = {}, false
     for _, uid in ipairs(cached_hostiles) do
         local u = df.unit.find(uid)
         if u and not dfhack.units.isDead(u) and not u.flags1.caged and not u.flags1.chained
-            and u.civ_id ~= our_civ and not slavery.is_slave(u)
+            and not slavery.is_fort_member(u) and not slavery.is_slave(u)
             and not slavery.state.snatch_marks[tostring(uid)]
             and auto_capture_eligible(u) then
             if any_cage and is_confirmed_downed(u) and not cages.assigned_cage_of(uid) then

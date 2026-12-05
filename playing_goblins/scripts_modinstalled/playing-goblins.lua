@@ -376,7 +376,8 @@ SlaveUnitAction.ATTRS{
         if not engine_ready() or not unit_sheet_clear() then return false end
         local u = dfhack.gui.getSelectedUnit(true)
         return u ~= nil and (slavery.can_enslave(u) or slavery.is_breaking(u)
-            or slavery.is_slave(u) or slavery.can_snatch(u))
+            or slavery.is_slave(u) or slavery.can_snatch(u)
+            or slavery.can_move_off_chain(u) or slavery.is_moving_off_chain(u))
     end,
 }
 
@@ -453,17 +454,61 @@ function SlaveUnitAction:init()
                     and slavery.enslave_block_reason(u) == 'no_dungeon'
             end,
         },
-        widgets.Label{
+        -- Out of the dungeon, Enslave waits: this row brings the prisoner
+        -- back with DF's own cage job (cages.lua MOVING A PRISONER).
+        widgets.HotkeyLabel{
             view_id = 'enslave_notindung',
             frame = { t = 0, l = 0 },
-            text = {
-                { text = 'Enslave ', pen = COLOR_DARKGREY },
-                { text = '(not in dungeon)', pen = COLOR_BROWN },
-            },
+            key = 'CUSTOM_CTRL_E',
+            label = 'Move to dungeon',
+            auto_width = true,
             visible = function()
                 local u = dfhack.gui.getSelectedUnit(true)
                 return engine_ready() and slavery.can_enslave(u)
                     and slavery.enslave_block_reason(u) == 'not_in_dungeon'
+                    and not slavery.is_moving(u)
+            end,
+            on_activate = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                if engine_ready() and u then slavery.move_to_dungeon(u) end
+            end,
+        },
+        widgets.Label{
+            view_id = 'enslave_moving',
+            frame = { t = 0, l = 0 },
+            text = {{ text = 'Moving to dungeon', pen = COLOR_GREY }},
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_enslave(u)
+                    and slavery.is_moving(u)
+            end,
+        },
+        -- A chained prisoner: off the chain into a dungeon cage, by the
+        -- cage's own job (cages.lua CHAINS and MOVING A PRISONER).
+        widgets.HotkeyLabel{
+            view_id = 'chain_move',
+            frame = { t = 0, l = 0 },
+            key = 'CUSTOM_CTRL_E',
+            label = 'Move to cage',
+            auto_width = true,
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_move_off_chain(u)
+                    and not slavery.is_moving(u)
+            end,
+            on_activate = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                if engine_ready() and u then slavery.move_to_dungeon(u) end
+            end,
+        },
+        widgets.Label{
+            view_id = 'chain_moving',
+            frame = { t = 0, l = 0 },
+            text = {{ text = 'Moving to cage', pen = COLOR_GREY }},
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.is_moving_off_chain(u)
+                    and not u.flags1.caged
             end,
         },
         widgets.Label{
@@ -826,17 +871,32 @@ function CaptiveList:init()
                     and slavery.enslave_block_reason(u) == 'no_dungeon'
             end,
         }
-        views[#views + 1] = widgets.Label{
+        -- Out of the dungeon, Enslave waits: bring the prisoner back
+        -- (cages.lua MOVING A PRISONER).
+        views[#views + 1] = widgets.HotkeyLabel{
             view_id = 'enslave_notindung' .. i,
             frame = { t = act_row, l = 19 },
-            text = {
-                { text = 'Enslave ', pen = COLOR_DARKGREY },
-                { text = '(not in dungeon)', pen = COLOR_BROWN },
-            },
+            label = 'Move to dungeon',
+            auto_width = true,
             visible = function()
                 local u = self.captives[i]
                 return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
                     and slavery.enslave_block_reason(u) == 'not_in_dungeon'
+                    and not slavery.is_moving(u)
+            end,
+            on_activate = function()
+                local u = self.captives[i]
+                if engine_ready() and u then slavery.move_to_dungeon(u) end
+            end,
+        }
+        views[#views + 1] = widgets.Label{
+            view_id = 'enslave_moving' .. i,
+            frame = { t = act_row, l = 19 },
+            text = {{ text = 'Moving to dungeon', pen = COLOR_GREY }},
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
+                    and slavery.is_moving(u)
             end,
         }
         views[#views + 1] = widgets.Label{
@@ -944,6 +1004,72 @@ BuiltMarks.ATTRS{
     end,
 }
 
+-- ---- CHAINS ----
+-- A built chain's sheet: the prisoner on it and Move to cage, the same move
+-- as on its unit sheet (cages.lua CHAINS and MOVING A PRISONER), laid out
+-- like the cage panels: a heading, the name, then the action row. Placed
+-- where BuiltMarks sits, on the guess that DF lays out a chain's sheet like
+-- a built cage's (not yet seen in a screenshot); move it with DFHack's
+-- overlay editor if it lands on something.
+-- A prisoner a worker has already taken off the chain is no longer on it,
+-- so the panel goes with it; its unit sheet still shows "Moving to cage".
+local function chained_prisoner()
+    if not slavery then return nil end
+    local b = dfhack.gui.getSelectedBuilding(true)
+    if not b or not df.building_chainst:is_instance(b) then return nil end
+    local u = b.chained
+    if u and (slavery.can_move_off_chain(u) or slavery.is_moving_off_chain(u)) then return u end
+end
+
+ChainMarks = defclass(ChainMarks, overlay.OverlayWidget)
+ChainMarks.ATTRS{
+    desc = 'Move to cage for the prisoner on a built chain.',
+    default_pos = { x = -51, y = 47 },
+    default_enabled = true,
+    viewscreens = 'dwarfmode/ViewSheets',
+    frame = { w = 46, h = 3 },
+    version = '1',
+    visible = function()
+        return engine_ready() and chained_prisoner() ~= nil
+    end,
+}
+
+function ChainMarks:init()
+    self:addviews{
+        widgets.Label{ frame = { t = 0, l = 0 }, text = 'Prisoner on chain:' },
+        widgets.Label{
+            frame = { t = 1, l = 0, w = NAME_WIDTH },
+            text = {{ text = function()
+                local u = chained_prisoner()
+                return u and row_name(u) or ''
+            end }},
+        },
+        widgets.HotkeyLabel{
+            view_id = 'chain_move',
+            frame = { t = 2, l = 2 },
+            label = 'Move to cage',
+            auto_width = true,
+            visible = function()
+                local u = chained_prisoner()
+                return u ~= nil and not slavery.is_moving(u)
+            end,
+            on_activate = function()
+                local u = chained_prisoner()
+                if engine_ready() and u then slavery.move_to_dungeon(u) end
+            end,
+        },
+        widgets.Label{
+            view_id = 'chain_moving',
+            frame = { t = 2, l = 2 },
+            text = {{ text = 'Moving to cage', pen = COLOR_GREY }},
+            visible = function()
+                local u = chained_prisoner()
+                return u ~= nil and slavery.is_moving_off_chain(u)
+            end,
+        },
+    }
+end
+
 OVERLAY_WIDGETS = {
     switches = GoblinSwitches,
     captive = CaptiveMark,
@@ -952,6 +1078,7 @@ OVERLAY_WIDGETS = {
     -- position is not reused for either new panel
     cagelist = LooseCageMarks,
     builtlist = BuiltMarks,
+    chainlist = ChainMarks,
 }
 
 local function is_combat_slave_unit(u)
