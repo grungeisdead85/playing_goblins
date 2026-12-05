@@ -240,7 +240,7 @@ function enslave(u)
         return false, 'Prisoner is already being broken in.'
     end
     if not slavery.can_enslave(u) then
-        return false, 'Target must be a living caged or chained sapient.'
+        return false, 'Target must be a living caged sapient.'
     end
     local reason = cages.enslave_block_reason(u)
     if reason == 'no_slave_master' then
@@ -249,10 +249,17 @@ function enslave(u)
     elseif reason == 'no_dungeon' then
         slavery.announce('Designate a dungeon zone to enslave prisoners.', COLOR_LIGHTRED)
         return false, 'Requires a dungeon zone.'
+    elseif reason == 'not_in_dungeon' then
+        slavery.announce('Prisoners are enslaved from a cage in the dungeon.', COLOR_LIGHTRED)
+        return false, 'Requires a cage in a dungeon zone.'
     elseif reason == 'no_training_zone' then
         slavery.announce('Designate an animal training zone to break in prisoners.', COLOR_LIGHTRED)
         return false, 'Requires an animal training zone.'
     end
+
+    -- Enslaving takes back a release still waiting (RELEASE, below). Only
+    -- once the checks above pass, so a refused Enslave leaves it be.
+    if slavery.state.releasing[tostring(u.id)] then cancel_release(u) end
 
     -- Already broken in (tame and trained) or a snatched baby: finalize immediately.
     if (u.flags1.tame and cages.is_trained_level(u.training_level))
@@ -437,28 +444,69 @@ function free(u)
 end
 
 -- ---- RELEASE (the cage panel's Release) ----
--- Lets a captive out of its built cage the way DF does (cages.lua header:
--- CAGES AND RELEASE): breaking in is cancelled first, then the cage posts
--- DF's own Release job and a worker sets the unit down on the worker's
--- tile. The unit stays what it was: a slave is still a slave, and a foreign
--- prisoner (a marauder since it was caged) is hostile again once out, like
--- DF's own released invaders. A baby waits in the cage until it is a child
--- (state.caged_freed; poll() section 1d lets it out then).
+-- Lets a captive out of its cage the way free() lets out an adult
+-- (cages.release_from_cage, then off every cage's assignment). The click
+-- only marks the release (state.releasing): the unit comes out on the first
+-- game tick after it (finish_release()), so while the game is paused the
+-- mark can still be taken back (cancel_release(), the cage panel's
+-- "Releasing"). Breaking in is cancelled as the unit comes out. A baby
+-- stays marked until it is a child (poll() section 4, slavery.lua), and its
+-- breaking in is cancelled at once, the wait being long. A release still
+-- marked in a save is done by the first poll after loading ('ticks'
+-- timers are cancelled when the world unloads).
+-- DF's own Release job is not used: DF
+-- posts none for a cage in a dungeon zone (tested 2026-12-04, as with
+-- CageLargeCreature), and when it does (cage detached), its
+-- ReleaseLargeCreature moves the unit into a loose cage the worker brings
+-- instead of letting it out; an Animals stockpile then takes that cage
+-- (pg-cagewatch, 2026-12-04). The unit stays what it was: a slave is
+-- still a slave, and a foreign prisoner (a marauder since it was caged) is
+-- hostile again once out, like DF's own released invaders.
+
+-- Lets a marked unit out now (header above). Called on the first game tick
+-- after the click, or by poll() section 4 (a baby grown to a child, or a
+-- mark left in a save).
+function finish_release(u)
+    slavery.state.releasing[tostring(u.id)] = nil
+    if dfhack.units.isDead(u) or not u.flags1.caged then return false end
+    if slavery.is_breaking(u) then cancel_breaking(u) end
+    cages.release_from_cage(u)
+    cages.unassign_from_cages(u.id)
+    slavery.save()
+    slavery.announce(slavery.unit_name(u) .. ' has been let out of the cage.', COLOR_WHITE)
+    return true
+end
+
 function release(u)
     if not u or not u.flags1.caged then return false, 'Not in a cage.' end
     if slavery.is_releasing(u) then return true end
-    if slavery.is_breaking(u) then cancel_breaking(u) end
     local key = tostring(u.id)
+    slavery.state.releasing[key] = true
     if u.profession == df.profession.BABY then
-        slavery.state.caged_freed[key] = true
+        if slavery.is_breaking(u) then cancel_breaking(u) end
         slavery.save()
         slavery.announce(slavery.unit_name(u) .. ' will be let out once it is a child.', COLOR_GREY)
         return true
     end
-    local ok, why = cages.release_via_job(u)
-    if not ok then return false, why end
     slavery.save()
-    slavery.announce('Releasing ' .. slavery.unit_name(u) .. ' from the cage.', COLOR_WHITE)
+    -- Out on the first game tick, not on the click: a 'ticks' timer only
+    -- counts while the game runs.
+    local uid = u.id
+    dfhack.timeout(1, 'ticks', function()
+        local ru = df.unit.find(uid)
+        if ru and slavery.state.releasing[tostring(uid)] then finish_release(ru) end
+    end)
+    return true
+end
+
+-- Takes back a release still waiting (the cage panel's "Releasing"). A
+-- baby's breaking in, cancelled when it was marked, does not come back.
+function cancel_release(u)
+    if not u then return false end
+    local key = tostring(u.id)
+    if not slavery.state.releasing[key] then return false end
+    slavery.state.releasing[key] = nil
+    slavery.save()
     return true
 end
 

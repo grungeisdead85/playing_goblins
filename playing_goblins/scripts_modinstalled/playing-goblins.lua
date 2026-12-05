@@ -454,6 +454,19 @@ function SlaveUnitAction:init()
             end,
         },
         widgets.Label{
+            view_id = 'enslave_notindung',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(not in dungeon)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'not_in_dungeon'
+            end,
+        },
+        widgets.Label{
             view_id = 'enslave_notrain',
             frame = { t = 0, l = 0 },
             text = {
@@ -741,14 +754,23 @@ function CaptiveList:init()
                 end
             end,
         }
-        views[#views + 1] = widgets.Label{
+        -- "Releasing" until the unit is out. Clicking it takes back a release
+        -- still waiting for the game to run (slavery.cancel_release); a freed
+        -- baby waiting to grow is not affected.
+        views[#views + 1] = widgets.HotkeyLabel{
             view_id = 'releasing' .. i,
             frame = { t = name_row, l = NAME_WIDTH + 1 },
-            text = {{ text = 'Releasing', pen = COLOR_GREY }},
+            label = 'Releasing',
+            text_pen = COLOR_GREY,
+            auto_width = true,
             visible = function()
                 local u = self.captives[i]
                 return self.can_release and u ~= nil and slavery ~= nil
                     and slavery.is_releasing(u)
+            end,
+            on_activate = function()
+                local u = self.captives[i]
+                if engine_ready() and u then slavery.cancel_release(u) end
             end,
         }
         views[#views + 1] = widgets.CycleHotkeyLabel{
@@ -802,6 +824,19 @@ function CaptiveList:init()
                 local u = self.captives[i]
                 return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
                     and slavery.enslave_block_reason(u) == 'no_dungeon'
+            end,
+        }
+        views[#views + 1] = widgets.Label{
+            view_id = 'enslave_notindung' .. i,
+            frame = { t = act_row, l = 19 },
+            text = {
+                { text = 'Enslave ', pen = COLOR_DARKGREY },
+                { text = '(not in dungeon)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = self.captives[i]
+                return u ~= nil and slavery ~= nil and slavery.can_enslave(u)
+                    and slavery.enslave_block_reason(u) == 'not_in_dungeon'
             end,
         }
         views[#views + 1] = widgets.Label{
@@ -935,11 +970,16 @@ end
 SlaveUniform = defclass(SlaveUniform, overlay.OverlayWidget)
 SlaveUniform.ATTRS{
     desc = 'Uniform selector for a slave on its unit sheet.',
-    default_pos = { x = -52, y = 11 },
+    -- The row above SlaveUnitAction. A negative x anchors the right edge, so
+    -- at 36 wide (room for long uniform names) it sits 4 to the right of the
+    -- 32-wide rows' x = -52: the left edges line up and clear the portrait.
+    -- version 3 drops any position saved for the old x = -52 placement,
+    -- which ran under the portrait (2026-12-04).
+    default_pos = { x = -48, y = 11 },
     default_enabled = true,
     viewscreens = 'dwarfmode/ViewSheets/UNIT',
     frame = { w = 36, h = 1 },
-    version = '2',
+    version = '3',
     visible = function()
         local u = dfhack.gui.getSelectedUnit(true)
         return engine_ready() and unit_sheet_clear()

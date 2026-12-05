@@ -8,25 +8,39 @@
 -- Part of slavery.lua (overview and file list there).
 --
 -- HELPLESS (no grab contest, no escape rolls while it lasts):
---   is_helpless_for_snatch(). DF's own incapacitation (unconscious, webbed
---   10+, paralysis 100+; sleep counts, being DF's unconscious counter;
---   slavery.is_incapacitated), plus babies and children, patients DF keeps
---   in bed, and a body with no working leg and no working hand. Everything
---   short of that (pain, nausea, a lost leg, blood loss...) weakens the unit
---   in the contest instead, the way DF's own struggle roll weighs it.
+--   is_helpless_for_snatch(), the list tested in play (2026-12-01/12-02):
+--   babies and children; out cold, any web, paralysis 75+, asleep; and,
+--   for all but predators, bosses and large beasts, pain 75+, nausea or
+--   dizziness, no working legs, no working hands, blood at 65% or less, or
+--   a patient DF keeps in bed. The trauma tests came from play: a downed
+--   merchant left waiting days for a hauler walked off once her pain wore
+--   off, and wounded captives were not to RNG free of a hauler on a long
+--   walk. Whatever combat capture counts as downed (slavery.is_downed) is
+--   helpless here too, so a captive taken in a fight cannot win the haul
+--   back. DF's own incapacitation (unconscious, webbed 10+, paralysis 100+;
+--   slavery.is_incapacitated) falls inside this list. Asleep is DF's way:
+--   on the Sleep job and gone to sleep (slavery.is_asleep); a unit still
+--   walking to bed is awake.
 --
--- CONTEST MATH (DF's grip struggle 2026-12-04, on the tuning of 2026-12-02):
---   Each side's strength is DF's grip-struggle roll on the contest points
---   scale (DF'S GRIP STRUGGLE, below), less our scuffle penalties (lying
---   down, blood lost, wounds, lost legs and hands, needing a doctor). On top
---   go the parts DF's struggle does not cover: the snatcher's sneaking,
---   weapon skill and helpers; the victim's dodging, weapons, shield and
---   natural weapons (edge/latch/special interactions scaled by size,
---   predator/webber/flier/buildingdestroyer/megabeast bonuses). Grab and
---   escape chances come from the difference, with a 0% floor; struggle
+-- CONTEST MATH (tuning of 2026-12-02, with DF's grip struggle 2026-12-04):
+--   Each side's strength is its body size scaled by STRENGTH plus DF's
+--   grip-struggle core (skill and the other attributes; DF'S GRIP STRUGGLE,
+--   below), less the scuffle penalties: pain, exhaustion, stun, winding,
+--   lying down, blood lost, wounds, lost legs and hands, needing a doctor.
+--   On top go the parts DF's struggle does not cover: the snatcher's
+--   sneaking, weapon skill and helpers; the victim's dodging, weapons,
+--   shield and natural weapons (edge/latch/special interactions scaled by
+--   size, predator/webber/flier/buildingdestroyer/megabeast bonuses). Grab
+--   and escape chances come from the difference, with a 0% floor; struggle
 --   rolls run every STRUGGLE_INTERVAL ticks and are capped per haul.
---   Between two unhurt goblins of the same size, strength and skill, every
---   chance comes out as it did under the 2026-12-02 tuning.
+--   Every factor of the 2026-12-02 tuning keeps its tested weight, so pain,
+--   wounds and exhaustion take the fight out of a victim as they did. DF
+--   adds what that tuning did not weigh, each as DF's own roll does: the
+--   MELEE_COMBAT route to skill, the other attributes, a martial trance,
+--   fever, blindness, extreme thirst, hunger or sleepiness, light
+--   paralysis, and the tiring cost of each struggle. A factor both weigh
+--   (pain, exhaustion, stun, winding) counts once, at the tested weight,
+--   with DF's soldier-mood immunities.
 --   DF's own struggle code (breaking a grip, slipping a choke hold or a
 --   joint lock) is at 0x1406604F0, called from the combat resolver
 --   0x140663940 (PG_Disassembly_53.17.md section 13).
@@ -47,20 +61,31 @@ function is_helpless_for_snatch(u)
     if u.profession == df.profession.BABY or u.profession == df.profession.CHILD then
         return true
     end
-    -- DF's own incapacitation: its struggle roll for the unit is 0.
-    if slavery.is_incapacitated(u) or slavery.is_asleep(u) then return true end
+    -- Whatever stops a fight stops a haul struggle too.
+    if slavery.is_downed(u) then return true end
+    -- Out cold, webbed, paralyzed or asleep.
+    if (u.counters.unconscious or 0) > 0 then return true end
+    if (u.counters.webbed or 0) > 0 then return true end
+    if (u.counters2.paralysis or 0) >= 75 then return true end
+    if slavery.is_asleep(u) then return true end
     -- Predators, bosses, and large non-sapients remain dangerous while awake.
     if not slavery.caste_flag(u, 'CAN_LEARN') and slavery.is_predator_or_large_beast(u) then
         return false
     end
-    -- Cannot stand and has no working hand (or never had hands): nothing
-    -- left to fight or run with (design). Losing only one of the two is a
-    -- penalty in base_power() instead.
-    local st = u.status2
-    if st.limbs_stand_max > 0 and st.limbs_stand_count == 0 and st.limbs_grasp_count == 0 then
+    -- Beaten down: heavy pain, sick, no legs or no hands, heavy blood loss,
+    -- or a patient DF keeps in bed (health flag SHOULD_NOT_MOVE).
+    if not slavery.caste_flag(u, 'NOPAIN') and (u.counters.pain or 0) >= 75 then return true end
+    if (u.counters.nausea or 0) > 0 or (u.counters.dizziness or 0) > 0 then return true end
+    if u.status2.limbs_stand_max > 0 and u.status2.limbs_stand_count == 0 then
         return true
     end
-    -- A patient DF keeps in bed (health flag SHOULD_NOT_MOVE).
+    if u.status2.limbs_grasp_max > 0 and u.status2.limbs_grasp_count == 0 then
+        return true
+    end
+    local bmax = u.body.blood_max
+    if bmax and bmax > 0 and (u.body.blood_count / bmax) <= 0.65 then
+        return true
+    end
     if u.health and u.health.flags and u.health.flags.should_not_move then
         return true
     end
@@ -158,11 +183,20 @@ end
 --   the whole roll is then halved when partly webbed, halved at any
 --   paralysis and quartered at 50+, and 0 when unconscious, webbed 10+ or
 --   paralysis 100+ (DF's incapacitation, slavery.is_incapacitated).
--- struggle_power() scores a unit the same way, each random term at its
--- average, on the contest points scale: body size keeps the tested curve
--- 6.5 * sqrt(size_cur / 100), and every point of DF's core is worth
--- CORE_PTS contest points. STRENGTH is one attribute term in DF's roll, so
--- it no longer multiplies body size as it did in the 2026-12-02 tuning.
+-- How the contest uses it (struggle_power(), base_power()):
+--   size   the tested curve 6.5 * sqrt(size_cur * (0.5 + STR / 2000) / 100).
+--          STRENGTH scales body size (2026-12-02) so a tiny strong creature
+--          does not out-muscle a goblin, and so it stays out of the core
+--   core   DF's, each random term at its average, worth CORE_PTS contest
+--          points a point (WRESTLING keeps its tested +3 a level)
+--   core multipliers  DF's, for what the tested tuning did not weigh:
+--          fever, nausea, dizziness, blindness, extreme needs
+--   pain, exhaustion, stun, winding  the tested scuffle penalties in place
+--          of DF's multipliers, so each counts once. DF's immunities hold:
+--          in any soldier mood stun and winding do not count, and in a
+--          martial trance pain and exhaustion do not either (pain neither in
+--          a strange mood)
+--   partial web and paralysis  DF's multipliers on the whole strength
 
 -- Contest points per point of DF's roll core. WRESTLING 10 adds 75 to the
 -- core on average, so 0.4 keeps it at +30, the 2026-12-02 tuning.
@@ -194,29 +228,21 @@ local function is_blind(u)
     return not u.flags2.vision_good and not u.flags2.vision_damaged
 end
 
--- DF's multipliers on the roll's core (0x14138393c to 0x141383c0f).
+-- DF's multipliers on the roll's core (0x14138393c to 0x141383c0f), for the
+-- conditions the tested tuning did not weigh. Pain, exhaustion, stun and
+-- winding are the tested scuffle penalties instead (base_power()).
 local function core_mult(u)
     local c, c2 = u.counters, u.counters2
     local mood = c.soldier_mood
-    local trance = mood == df.soldier_mood_type.MartialTrance
     local m = 1
     -- Shrugged off in any soldier mood (trance, rage, tantrum and the rest).
     if mood == df.soldier_mood_type.None then
         if (c.nausea or 0) > 0 then m = m / 2 end
-        if (c.winded or 0) > 0 then m = m / 2 end
-        if (c.stunned or 0) > 0 then m = m / 2 end
         if (c.dizziness or 0) > 0 then m = m / 2 end
         if (c2.fever or 0) > 0 then m = m / 2 end
     end
-    -- Shrugged off only in a martial trance (pain in a strange mood too).
-    if not trance then
-        if is_blind(u) then m = m / 4 end
-        if (c.pain or 0) >= 100 and u.mood == df.mood_type.None then m = m / 2 end
-        local ex = c2.exhaustion or 0
-        if ex >= 2000 then m = m * 0.75 end
-        if ex >= 4000 then m = m * 0.75 end
-        if ex >= 6000 then m = m * 0.75 end
-    end
+    -- Shrugged off only in a martial trance.
+    if mood ~= df.soldier_mood_type.MartialTrance and is_blind(u) then m = m / 4 end
     -- DF's fort-mode thresholds (adventure mode uses others).
     if (c2.thirst_timer or 0) >= 50000 then m = m / 2 end
     if (c2.hunger_timer or 0) >= 75000 then m = m / 2 end
@@ -250,15 +276,20 @@ local function struggle_power(u)
     -- tested square-root curve keeps big beasts from swamping every other part.
     p.size = u.body.size_info.size_cur
     if p.size <= 0 then p.size = 6000 end
-    p.size_pts = math.sqrt(math.max(100, p.size) / 100) * 6.5
+    -- STRENGTH (~1000 avg across all species) multiplies effective size
+    -- rather than adding flat points, so tiny high-STR critters don't
+    -- out-muscle humanoids (tuning of 2026-12-02).
+    p.str = phys_attr(u, 'STRENGTH')
+    p.size_pts = math.sqrt(math.max(100, p.size * (0.5 + math.max(0, p.str) / 2000)) / 100) * 6.5
     p.skill = math.max(slavery.unit_skill(u, 'WRESTLING'),
         math.floor(slavery.unit_skill(u, 'MELEE_COMBAT') / 4))
     if u.counters.soldier_mood == df.soldier_mood_type.MartialTrance then
         p.skill = 5 * (p.skill + 1)
     end
+    -- DF's core without its STRENGTH term (STRENGTH scales size, above).
     p.core = 15 + math.floor(15 * p.skill / 2)
-        + phys_attr(u, 'STRENGTH') / 200 + phys_attr(u, 'AGILITY') / 500
-        + phys_attr(u, 'ENDURANCE') / 500 + mental_attr(u, 'KINESTHETIC_SENSE') / 200
+        + phys_attr(u, 'AGILITY') / 500 + phys_attr(u, 'ENDURANCE') / 500
+        + mental_attr(u, 'KINESTHETIC_SENSE') / 200
         + mental_attr(u, 'SPATIAL_SENSE') / 500 + mental_attr(u, 'WILLPOWER') / 500
     p.core_mult = core_mult(u)
     p.wp_mult = web_paralysis_mult(u)
@@ -266,15 +297,31 @@ local function struggle_power(u)
     return p
 end
 
--- One side's strength: DF's struggle less our scuffle penalties (header:
--- CONTEST MATH). Returns the score and size_cur.
+-- One side's strength: its struggle power less the scuffle penalties of the
+-- 2026-12-02 tuning (header: CONTEST MATH). Returns the score and size_cur.
 local function base_power(u)
     local p = struggle_power(u)
     local score = p.power
-    -- The 2026-12-02 scuffle layer, which DF's struggle roll does not read.
-    -- Pain, exhaustion, stun and winding are DF's own multipliers now
-    -- (core_mult), so they are not taken off a second time here.
-    if u.flags1.on_ground then score = score - 15 end
+    local c, c2 = u.counters, u.counters2
+    local mood = c.soldier_mood
+    local calm = mood == df.soldier_mood_type.None
+    local trance = mood == df.soldier_mood_type.MartialTrance
+    -- Pain and exhaustion count except in a martial trance (pain not in a
+    -- strange mood either); stun and winding count only out of any soldier
+    -- mood. These are DF's own immunities for the same conditions.
+    local pain = 0
+    if not slavery.caste_flag(u, 'NOPAIN') and not trance and u.mood == df.mood_type.None then
+        pain = c.pain or 0
+    end
+    local exh = 0
+    if not slavery.caste_flag(u, 'NOEXERT') and not trance then exh = c2.exhaustion or 0 end
+    local stun = 0
+    if calm and not slavery.caste_flag(u, 'NOSTUN') then stun = c.stunned or 0 end
+    local wind = 0
+    if calm and not slavery.caste_flag(u, 'NOEXERT') then wind = c.winded or 0 end
+    local gnd = u.flags1.on_ground and 1 or 0
+    score = score - math.min(45, pain * 0.65) - math.min(20, exh / 200)
+        - math.min(25, stun * 0.5) - math.min(20, wind * 0.5) - (gnd * 15)
     local bmax = u.body.blood_max
     if bmax and bmax > 0 and u.body.blood_count < bmax then
         score = score - (1.0 - (u.body.blood_count / bmax)) * 110

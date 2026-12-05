@@ -16,9 +16,14 @@
 --   uncages the unit (0x14137F3D0: CONTAINED_IN_ITEM / CONTAINS_UNIT
 --   refs, a JailReleased thought, the caged and trade flags, its path,
 --   the reaction cache) and sets it down on the worker's own tile
---   (0x141392330). release_via_job() (the cage panel's Release) leaves it
---   to that job: off the cage's assignment, with the cage detached from
---   its dungeon zones as for a haul until the unit is out.
+--   (0x141392330). Watched in play (pg-cagewatch, 2026-12-04): DF posts no
+--   Release job for a cage in a dungeon zone, as with CageLargeCreature.
+--   With the cage detached it posts ReleaseLargeCreature at once, but that
+--   job moves the unit into a loose cage the worker brings (it needs a spare
+--   cage) rather than letting it out, and an Animals stockpile then takes the
+--   loose cage, prisoner and all. The built cage itself stayed put, detached
+--   for 7000 ticks. So the cage panel's Release uses release_from_cage()
+--   (breaking.release).
 --   release_from_cage() puts the unit on the cage's tile
 --   instead and skips DF's steps. Adults walk off fine, but an orphan
 --   baby released that way (U7358, 2026-12-02) vanished from the map and
@@ -331,10 +336,20 @@ function find_free_cage(u, reserved)
 end
 
 -- Nil when u can be enslaved; otherwise reason code.
+-- A prisoner is enslaved only from a built cage in a dungeon zone (design
+-- 2026-12-04); a loose cage or a built cage elsewhere holds it but does not
+-- count. Chained prisoners are not enslaved at all (slavery.can_enslave).
+local function in_dungeon_cage(u)
+    local item = dfhack.units.getContainer(u)
+    local b = item and dfhack.items.getHolderBuilding(item)
+    return b ~= nil and df.building_cagest:is_instance(b) and is_in_dungeon(b)
+end
+
 function enslave_block_reason(u)
     if not slavery.can_enslave(u) then return 'cannot_enslave' end
     if not has_slave_master() then return 'no_slave_master' end
     if not has_dungeon_zone() then return 'no_dungeon' end
+    if u.flags1.caged and not in_dungeon_cage(u) then return 'not_in_dungeon' end
     if not (u.flags1.tame and is_trained_level(u.training_level))
         and u.profession ~= df.profession.BABY
         and not has_animal_training_zone() then
@@ -388,25 +403,6 @@ function release_from_cage(u)
     u.flags1.caged = false
     if not x then x, y, z = dfhack.units.getPosition(u) end
     if x then dfhack.units.teleport(u, xyz2pos(x, y, z)) end
-end
-
--- Release the way DF does it (header: CAGES AND RELEASE): off the cage's
--- assignment, so the built cage posts its own Release job and a worker sets
--- the unit down on the worker's tile. The cage is detached from its dungeon
--- zones first, as for a haul (snatching.lua header), and state.releasing
--- keeps it detached until the unit is out (poll() section 4, slavery.lua).
--- Unassign comes first: unassign_from_cages() re-attaches a detached cage
--- left with no assignment. Only a built cage posts the job.
-function release_via_job(u)
-    local item = dfhack.units.getContainer(u)
-    local b = item and dfhack.items.getHolderBuilding(item)
-    if not (b and df.building_cagest:is_instance(b)) then
-        return false, 'Not in a built cage.'
-    end
-    unassign_from_cages(u.id)
-    detach_dungeon_zones(b)
-    slavery.state.releasing[tostring(u.id)] = b.id
-    return true
 end
 
 function release_from_chain(u)

@@ -18,8 +18,8 @@
 --   switches: capture_downed (sapients, default ON) and
 --   capture_downed_beasts (non-sapients >= size_cur 3000 / dog-sized,
 --   default OFF; predators/bosses/large beasts >= 15000 require true
---   incapacitation: unconscious >= 250, webbed 10+ or paralysis 100+,
---   DF's own thresholds, slavery.is_incapacitated).
+--   incapacitation: unconscious >= 250, paralysis >= 75, or webbed; the
+--   thresholds tested in play, slavery.is_downed).
 --   DF's animal-hauling labor enum is HAUL_ANIMALS (plural; singular
 --   HAUL_ANIMAL is nil). Standing Orders switches (slaves_snatch,
 --   beasts_snatch) pause HAUL_ANIMALS on excluded workers only while a
@@ -113,8 +113,19 @@ function snatch_contact(u, rec)
     return false
 end
 
+-- In our hands already: dragged by one of ours (a snatch whose grab is won).
+local function held_by_us(u, our_civ)
+    local drg = (u.relationship_ids and u.relationship_ids.Dragger) or -1
+    if drg < 0 then return false end
+    local h = df.unit.find(drg)
+    return h ~= nil and h.civ_id == our_civ
+end
+
 -- Flips every other living awake outsider of civ_id on the map hostile, and
 -- cancels any pending peaceful snatch cages on them so they must be won in combat.
+-- Anyone one of ours is already dragging is left be: turning them hostile
+-- cancelled their snatch and set them loose with no "broke free"
+-- (2026-12-04: a merchant being hauled went free when his horse was grabbed).
 local function aggro_civ_on_map(civ_id, snatched_id)
     local our_civ = df.global.plotinfo.civ_id
     if not civ_id or civ_id < 0 or civ_id == our_civ then return 0 end
@@ -123,7 +134,7 @@ local function aggro_civ_on_map(civ_id, snatched_id)
         if other.id ~= snatched_id and other.civ_id == civ_id
             and slavery.is_living_sapient(other) and not slavery.is_slave(other)
             and not other.flags1.caged and not other.flags1.chained
-            and not slavery.is_downed(other) then
+            and not slavery.is_downed(other) and not held_by_us(other, our_civ) then
             provoke_hostile(other)
             local okey = tostring(other.id)
             local orec = slavery.state.snatch_marks[okey]
@@ -170,6 +181,11 @@ function on_outsider_snatched(u, rec)
     rec.alerted = true
     local civ_id = rec.aggro_civ
     -- Drop merchant/visitor departure ties without making the grabbed victim hostile.
+    -- This is also why a snatched outsider merchant does not go mad in the
+    -- cage: DF's own caging step (0x14137f650) sends a caged merchant or
+    -- diplomat insane (flags1 bits 6 and 11, read from the exe 2026-12-04),
+    -- and these flags are gone by then. A visitor of our own civ, snatched in
+    -- 'own_snatch' mode (set_snatch), keeps them, so DF's madness takes it.
     u.flags1.merchant = false
     u.flags1.diplomat = false
     u.flags2.visitor = false
@@ -500,12 +516,11 @@ local function is_confirmed_downed(u)
         downed_streak[u.id] = nil
         return false
     end
-    -- Downed past doubt: DF's own incapacitation thresholds (webbed 10+,
-    -- paralysis 100+; slavery.is_incapacitated) with a lasting knockout, or
-    -- a sapient in extreme pain.
+    -- Downed past doubt: a lasting knockout, any web, paralysis 75+ (the
+    -- thresholds tested in play, slavery.is_downed), or a sapient in extreme pain.
     if (u.counters.unconscious or 0) >= 250
-        or (u.counters.webbed or 0) >= 10
-        or (u.counters2.paralysis or 0) >= 100
+        or (u.counters.webbed or 0) > 0
+        or (u.counters2.paralysis or 0) >= 75
         or (slavery.caste_flag(u, 'CAN_LEARN') and not slavery.caste_flag(u, 'NOPAIN')
             and (u.counters.pain or 0) >= 100) then
         downed_streak[u.id] = nil

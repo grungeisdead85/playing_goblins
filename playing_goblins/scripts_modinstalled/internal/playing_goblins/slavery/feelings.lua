@@ -159,8 +159,10 @@ end
 -- Replaces the old amplifier, which added a fixed 160-900 per new-looking
 -- record and fired on every refresh of the newest one (U7581, 2026-12-04:
 -- +198 every 20 ticks against DF's +20 every 100 for the same lack of a well).
-local DF_STRESS_MAX = 100000
-
+-- The weighting stops at the old amplifier's ceiling: 35000, plus 7000 for
+-- each training step below Domesticated (84000 for a semi-wild slave). Design
+-- (2026-12-01): slaves are miserable, not in constant tantrums. DF's own
+-- stress still goes past the ceiling as DF makes it.
 local function weigh_slave_stress(u)
     local soul = u.status and u.status.current_soul
     local p = soul and soul.personality
@@ -171,10 +173,12 @@ local function weigh_slave_stress(u)
     if seen == nil then return end
     local added = p.stress - seen
     if added <= 0 then return end
-    local mult = slave_stress_mult(u)
+    local mult, gap = slave_stress_mult(u)
     local extra = math.floor(added * (mult - 1) + 0.5)
     if extra <= 0 then return end
-    p.stress = math.min(DF_STRESS_MAX, p.stress + extra)
+    local cap = 35000 + gap * 7000
+    if p.stress >= cap then return end
+    p.stress = math.min(cap, p.stress + extra)
     stress_seen[u.id] = p.stress
 end
 
@@ -408,10 +412,18 @@ function poll_goblin_cruelty()
             local soul = c.status and c.status.current_soul
             local p = soul and soul.personality
             if p then
-                for i = #p.emotions - 1, math.max(0, #p.emotions - 12), -1 do
+                -- Every record is checked for EMPATHY, not only the newest 12:
+                -- DF refreshes an existing record in place when its thought
+                -- repeats (measured 2026-12-04, header), so an EMPATHY record
+                -- that has sunk below the newest 12 would never be seen again
+                -- (goblins were showing empathy everywhere, 2026-12-04).
+                -- Waterfall bliss stays at the newest 12, as tested (each
+                -- flip adds 600 stress).
+                local n_emo = #p.emotions
+                for i = n_emo - 1, 0, -1 do
                     local e = p.emotions[i]
                     if e then
-                        if wf_thought ~= nil and indifferent ~= nil
+                        if i >= n_emo - 12 and wf_thought ~= nil and indifferent ~= nil
                             and e.thought == wf_thought and e.type ~= indifferent then
                             e.type = indifferent
                             e.severity = 0
