@@ -25,6 +25,8 @@
 --   adoption.lua   goblins adopting slaves
 --   duty.lua       war and hunting slave duty
 --   uniforms.lua   slave gear and uniforms
+--   training.lua   war and hunting slave combat training (demos, sparring,
+--                  solo drills, archery practice)
 --
 -- HOW THE FILES TALK:
 --   Each file is a DFHack module loaded with reqscript(). A function or
@@ -69,6 +71,7 @@ local contest   = reqscript('internal/playing_goblins/slavery/contest')
 local adoption  = reqscript('internal/playing_goblins/slavery/adoption')
 local duty      = reqscript('internal/playing_goblins/slavery/duty')
 local uniforms  = reqscript('internal/playing_goblins/slavery/uniforms')
+local training  = reqscript('internal/playing_goblins/slavery/training')
 
 local SITE_KEY          = 'playing_goblins_slavery'
 local REPEAT_KEY        = 'playing_goblins_slavery'
@@ -123,6 +126,11 @@ local function default_state()
         -- [tostring(baby unit id)] = its mother's unit id: a baby we hold,
         -- its Mother id parked here so she cannot take it back (BABY HOLD)
         baby_holds = {},
+        -- [tostring(unit_id)] = { kind=, act_id=, ev_id=, own=, slot=, started= }
+        -- active combat training sessions for war/hunting slaves (training.lua)
+        training = {},
+        -- [tostring(unit_id)] = { labor_idx, ... } non-HUNT labors paused during training
+        training_labors = {},
         stats = { enslaved = 0, freed = 0, snatched = 0 },
     }
 end
@@ -155,6 +163,8 @@ local function load()
     state.caged_freed = state.caged_freed or {}
     state.releasing = state.releasing or {}
     state.baby_holds = state.baby_holds or {}
+    state.training = state.training or {}
+    state.training_labors = state.training_labors or {}
     state.stats = state.stats or { enslaved = 0, freed = 0, snatched = 0 }
 end
 
@@ -574,6 +584,8 @@ local function poll()
             cages.remove_training_assignment(uid)
             feelings.clear_slave_runtime_mood(uid)
             state.deployed_labors[key] = nil
+            state.training[key] = nil
+            state.training_labors[key] = nil
             state.slaves[key] = nil
             changed = true
         elseif dfhack.units.isActive(u) then
@@ -991,6 +1003,9 @@ local function poll()
     -- 1d. Cancel any stale basic TrainAnimal job when War/Hunting training is toggled on.
     duty.sync_combat_train_jobs()
 
+    -- 1e-train. War/hunting slave barracks demonstrations, sparring, drills, archery.
+    if training.poll() then changed = true end
+
     -- 3a. Sync HAUL_ANIMALS suppression for excluded slave/beast snatchers.
     if snatching.sync_snatch_haul_suppression() then changed = true end
 
@@ -1037,6 +1052,7 @@ function start()
     goblin_fort = read_goblin_fort()
     if goblin_fort then
         breaking.reapply_slaves()
+        training.start_watch()
         repeatUtil.scheduleEvery(REPEAT_KEY, POLL_TICKS, 'ticks', function()
             local ok, err = xpcall(poll, debug.traceback)
             if not ok then log_error('poll', err) end
@@ -1048,17 +1064,20 @@ end
 function stop()
     snatching.stop_combat_watch()
     snatching.stop_baby_watch()
+    training.stop_watch()
     repeatUtil.cancel(REPEAT_KEY)
     if dfhack.isMapLoaded() then
         local c1 = snatching.restore_suppressed_haul()
         local c2 = duty.restore_all_deployed_labors()
-        if c1 or c2 then save() end
+        local c3 = training.restore_all_training_labors()
+        if c1 or c2 or c3 then save() end
     end
     -- Each file clears its own runtime caches.
     feelings.reset()
     uniforms.reset()
     duty.reset()
     growth.reset()
+    training.reset()
     logged_errors = {}
     running = false
 end

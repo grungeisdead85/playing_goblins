@@ -46,8 +46,9 @@
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
 local slavery = reqscript('internal/playing_goblins/slavery')
-local cages   = reqscript('internal/playing_goblins/slavery/cages')
-local contest = reqscript('internal/playing_goblins/slavery/contest')
+local cages    = reqscript('internal/playing_goblins/slavery/cages')
+local contest  = reqscript('internal/playing_goblins/slavery/contest')
+local training = reqscript('internal/playing_goblins/slavery/training')
 local repeatUtil = require('repeat-util')
 
 -- repeat-util key of the 1-tick combat watch (bottom of this file).
@@ -496,6 +497,7 @@ function set_snatch(u, on)
     -- straight to the cage without aggroing the fort. Our civ's merchants and
     -- visitors are not the fort's own and go as outsiders, below.
     if slavery.is_fort_member(u) then
+        training.leave_training(u)
         slavery.state.snatch_marks[key] = {
             mode = 'own_snatch',
             explicit = true,

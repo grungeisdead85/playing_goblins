@@ -30,7 +30,8 @@
 -- ==========================================
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
-local slavery = reqscript('internal/playing_goblins/slavery')
+local slavery  = reqscript('internal/playing_goblins/slavery')
+local training = reqscript('internal/playing_goblins/slavery/training')
 
 -- Runtime caches, keyed by unit id: reset() clears them all when the mod
 -- stops, forget() one unit's when it becomes a slave or stops being one.
@@ -798,6 +799,11 @@ function equip_combat_slave(u, now, claimed_cache)
         return equip_work_slave(u, now, claimed_cache)
     end
     if u.flags1.caged or u.flags1.chained or slavery.is_unconscious(u) then return claimed_cache end
+    -- Do not touch uniforms while a training session has cur_uniform locked
+    -- to REGULAR/TRAINING/TRAINING_RANGED (training.lua header).
+    if training.is_training(u) or (u.uniform and u.uniform.cur_uniform ~= 0) then
+        return claimed_cache
+    end
 
     local ux, uy, uz = dfhack.units.getPosition(u)
     local upos = ux and xyz2pos(ux, uy, uz) or nil

@@ -58,6 +58,7 @@ local cages     = reqscript('internal/playing_goblins/slavery/cages')
 local feelings  = reqscript('internal/playing_goblins/slavery/feelings')
 local snatching = reqscript('internal/playing_goblins/slavery/snatching')
 local duty      = reqscript('internal/playing_goblins/slavery/duty')
+local training  = reqscript('internal/playing_goblins/slavery/training')
 
 local function compute_break_rounds(u)
     if u and u.profession == df.profession.CHILD then return 1 end
@@ -145,6 +146,22 @@ function finish_enslave(u, brec)
 
     cages.clear_hostile_and_visitor_flags(u)
     u.flags2.slaughter = false
+    -- Former caravan/diplomat captives stay listed in plotinfo.meeting_requests
+    -- (and carry u.meeting.target_entity >= 0), causing 0x140228290's
+    -- "Attend Meeting" to repeatedly cancel their activities.
+    pcall(function()
+        local mr = df.global.plotinfo.meeting_requests
+        if mr then
+            for i = #mr - 1, 0, -1 do
+                if mr[i] == u.id then mr:erase(i) end
+            end
+        end
+        if u.meeting then
+            u.meeting.state = 0
+            u.meeting.target_entity = -1
+            u.meeting.target_role = -1
+        end
+    end)
 
     -- Babies become permanent Domesticated slaves immediately; adults preserve
     -- DF's rolled training_level and RevertWildTimer from the break-in pass.
@@ -297,6 +314,22 @@ function enslave(u)
     cages.disengage_combat(u)
     cages.clear_hostile_and_visitor_flags(u)
     u.flags2.slaughter = false
+    -- Former caravan/diplomat captives stay listed in plotinfo.meeting_requests
+    -- (and carry u.meeting.target_entity >= 0), causing 0x140228290's
+    -- "Attend Meeting" to repeatedly cancel their activities.
+    pcall(function()
+        local mr = df.global.plotinfo.meeting_requests
+        if mr then
+            for i = #mr - 1, 0, -1 do
+                if mr[i] == u.id then mr:erase(i) end
+            end
+        end
+        if u.meeting then
+            u.meeting.state = 0
+            u.meeting.target_entity = -1
+            u.meeting.target_role = -1
+        end
+    end)
 
     -- Queue native DF animal training while keeping outsider civ_id and
     -- CAN_SPEAK intact (verified 2026-12-02 on U7354: TrainAnimal runs with
@@ -383,6 +416,7 @@ function free(u)
         if u.flags1.caged then cages.release_from_cage(u) end
         cages.unassign_from_cages(u.id)
     end
+    training.leave_training(u)
     if u.flags1.chained then cages.release_from_chain(u) end
     cages.unlink_dragger(u, false)
     if slavery.state.snatch_marks[key] then
@@ -536,6 +570,20 @@ function apply_slave_runtime_flags(u)
     local is_juvenile = (u.profession == df.profession.BABY or u.profession == df.profession.CHILD)
     u.enemy.caste_flags.CAN_SPEAK = false
     u.enemy.caste_flags.PET = true
+    -- Clear leftover caravan/diplomat meeting requests on saves from earlier versions.
+    pcall(function()
+        local mr = df.global.plotinfo.meeting_requests
+        if mr then
+            for i = #mr - 1, 0, -1 do
+                if mr[i] == u.id then mr:erase(i) end
+            end
+        end
+        if u.meeting and (u.meeting.target_entity ~= -1 or u.meeting.target_role ~= -1) then
+            u.meeting.state = 0
+            u.meeting.target_entity = -1
+            u.meeting.target_role = -1
+        end
+    end)
     u.enemy.caste_flags.TRAINABLE_WAR = not is_juvenile
     u.enemy.caste_flags.TRAINABLE_HUNTING = not is_juvenile
     if not is_juvenile then
@@ -551,6 +599,7 @@ end
 
 function on_slave_reverted(u, rec, key)
     local our_civ = df.global.plotinfo.civ_id
+    training.leave_training(u)
     cages.remove_training_assignment(u.id)
     cages.clear_revert_timer(u)
     u.flags1.tame = false

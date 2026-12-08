@@ -43,6 +43,7 @@ local slavery  = reqscript('internal/playing_goblins/slavery')
 local cages    = reqscript('internal/playing_goblins/slavery/cages')
 local duty     = reqscript('internal/playing_goblins/slavery/duty')
 local uniforms = reqscript('internal/playing_goblins/slavery/uniforms')
+local training = reqscript('internal/playing_goblins/slavery/training')
 
 -- Tunables, and runtime caches that reset() clears when the mod stops.
 local FEAR_RADIUS       = 14
@@ -213,6 +214,7 @@ function clear_slave_runtime_mood(uid)
     fed_cd[uid] = nil
     uniforms.forget(uid)
     duty.forget(uid)
+    training.forget(uid)
 end
 
 function add_emotion(u, emo_name, thought_name, stress_delta, stress_limit, sev, subthought)

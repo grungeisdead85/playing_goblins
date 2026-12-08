@@ -25,6 +25,7 @@
 local slavery   = reqscript('internal/playing_goblins/slavery')
 local feelings  = reqscript('internal/playing_goblins/slavery/feelings')
 local snatching = reqscript('internal/playing_goblins/slavery/snatching')
+local training  = reqscript('internal/playing_goblins/slavery/training')
 
 -- Runtime caches, keyed by unit id: reset() clears them all when the mod
 -- stops, forget() one unit's when it becomes a slave or stops being one.
@@ -87,7 +88,16 @@ function restore_all_deployed_labors()
     return changed
 end
 
-local function is_handler_deployed(fol)
+local function is_training_order(ord)
+    if not ord then return false end
+    if df.squad_order_trainst and df.squad_order_trainst:is_instance(ord) then
+        return true
+    end
+    local ok, ot = pcall(function() return ord:getType() end)
+    return ok and ot == df.squad_order_type.TRAIN
+end
+
+function is_handler_deployed(fol)
     if not fol or dfhack.units.isDead(fol) or fol.flags1.caged then return false end
     if (fol.opponent and fol.opponent.unit_id or -1) >= 0 then return true end
     local fj = fol.job.current_job
@@ -96,12 +106,21 @@ local function is_handler_deployed(fol)
     if sq_id >= 0 then
         local sq = df.squad.find(sq_id)
         if sq then
-            local ok_o, has_o = pcall(function() return #sq.orders > 0 end)
-            if ok_o and has_o then return true end
+            local has_combat_order = false
+            pcall(function()
+                for _, ord in ipairs(sq.orders) do
+                    if not is_training_order(ord) then has_combat_order = true; return end
+                end
+            end)
+            if has_combat_order then return true end
             local pos_idx = fol.military.squad_position
             if pos_idx >= 0 and pos_idx < #sq.positions then
-                local ok_po, has_po = pcall(function() return #sq.positions[pos_idx].orders > 0 end)
-                if ok_po and has_po then return true end
+                pcall(function()
+                    for _, ord in ipairs(sq.positions[pos_idx].orders) do
+                        if not is_training_order(ord) then has_combat_order = true; return end
+                    end
+                end)
+                if has_combat_order then return true end
             end
         end
     end
@@ -142,7 +161,7 @@ local function cancel_basic_train_job_for(uid)
     return false
 end
 
-local function effective_combat_handler(u)
+function effective_combat_handler(u)
     local fol = u.following
     if fol and not dfhack.units.isDead(fol) and not unit_leading_training(fol) then
         return fol
@@ -176,8 +195,8 @@ end
 
 -- Safely detaches a slave from a non-essential job without destroying
 -- construction sites or deleting queued workshop orders. Returns true when
--- the slave is clear to have civilian labors paused.
-local function release_slave_job(u, j, keep_hunt)
+-- the slave is clear to have civilian labors paused (or start training).
+function release_slave_job(u, j, keep_hunt)
     if not j then return true end
     if COMBAT_SLAVE_KEEP_JOBS[j.job_type] then return true end
     if keep_hunt and j.job_type == df.job_type.Hunt then return true end
@@ -205,12 +224,16 @@ function enforce_combat_slave_duty(u)
 
     if is_combat and not slavery.state.snatch_marks[key] then
         handler = effective_combat_handler(u)
-        self_fighting = (u.opponent and u.opponent.unit_id or -1) >= 0
+        local opp_id = (u.opponent and u.opponent.unit_id) or -1
+        self_fighting = opp_id >= 0 and not training.is_sparring_with(u, opp_id)
         active_now = self_fighting or is_handler_deployed(handler)
         if active_now then
             deploy_hold_until[u.id] = now + DEPLOY_HOLD_TICKS
         end
         deployed = active_now or (now < (deploy_hold_until[u.id] or 0))
+        if deployed and training.is_training(u) then
+            training.leave_training(u)
+        end
     else
         deploy_hold_until[u.id] = nil
     end
@@ -226,6 +249,9 @@ function enforce_combat_slave_duty(u)
     end
 
     local being_trained = unit_leading_training(u.following)
+    if being_trained and training.is_training(u) then
+        training.leave_training(u)
+    end
     local hunt_labor = df.unit_labor.HUNT
     local changed = false
 
