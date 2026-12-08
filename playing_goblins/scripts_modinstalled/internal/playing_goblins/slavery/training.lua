@@ -657,11 +657,15 @@ local function pause_training_labors(u)
     if not u then return end
     local key = tostring(u.id)
     local hunt_labor = df.unit_labor.HUNT
+    local boosted = slavery.state.boosted_haul and slavery.state.boosted_haul[key]
+    if boosted then slavery.state.boosted_haul[key] = nil end
     if not slavery.state.training_labors[key] then
         local saved = {}
         for i = 0, #u.status.labors - 1 do
             if i ~= hunt_labor and u.status.labors[i] then
-                saved[#saved + 1] = i
+                if not (boosted and i == snatching.HAUL_ANIMAL) then
+                    saved[#saved + 1] = i
+                end
                 u.status.labors[i] = false
             end
         end

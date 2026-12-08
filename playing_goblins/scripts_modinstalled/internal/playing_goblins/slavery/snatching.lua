@@ -10,9 +10,9 @@
 -- haul is under way. Part of slavery.lua (overview and file list there).
 --
 -- SNATCHING AND BEAST CAPTURE (measured 2026-12-01/12-02):
---   Requires a Slave Master, a Dungeon zone, and a reachable empty built
---   cage inside the dungeon (temporarily detached from Dungeon relations
---   during the haul so DF's CageLargeCreature job can run).
+--   Requires a Dungeon zone and a reachable empty built cage inside the
+--   dungeon (temporarily detached from Dungeon relations during the haul so
+--   DF's CageLargeCreature job can run). Enslaving still requires a Slave Master.
 --   Manual snatching works on any living creature (except fort-owned tame
 --   non-sapients). Auto combat-capture is split into two Standing Orders
 --   switches: capture_downed (sapients, default ON) and
@@ -20,10 +20,25 @@
 --   default OFF; predators/bosses/large beasts >= 15000 require true
 --   incapacitation: unconscious >= 250, paralysis >= 75, or webbed; the
 --   thresholds tested in play, slavery.is_downed).
---   DF's animal-hauling labor enum is HAUL_ANIMALS (plural; singular
---   HAUL_ANIMAL is nil). Standing Orders switches (slaves_snatch,
---   beasts_snatch) pause HAUL_ANIMALS on excluded workers only while a
---   snatch is active and restore it once snatches clear.
+--   SNATCHERS WORK DETAIL (read from Dwarf Fortress.exe 53.17, 2026-12-08):
+--     DF's animal-hauling labor enum is HAUL_ANIMALS (plural; singular
+--     HAUL_ANIMAL is nil). Snatch eligibility is controlled by a vanilla
+--     Labor -> Work Details entry ("Snatchers", Hunter icon, no_modify=true,
+--     all allowed_labors=false) stored in plotinfo.labor_info.work_details.
+--     - FUN_140442370 (labor sync) is event-driven (UI/load/arrival, never
+--       polled) and skips all-false allowed_labors without touching labors
+--       or uniform pickup; FUN_1404381c0 skips tool mutual-exclusion and
+--       natively flips Everybody <-> OnlySelected on first/last assignment.
+--     - Identified by unused bit 30 of work_detail.flags (preserved by
+--       0x1404381c0's & 0xfffffff3 mask) with state.snatch_wd_name fallback,
+--       so player renaming/reordering never breaks it and accidental deletion
+--       is healed on the next poll.
+--     - While snatch_marks is empty, HAUL_ANIMALS stays untouched (normal
+--       livestock hauling and Move to dungeon/cage). While a snatch is active,
+--       sync_snatch_haul_suppression() temporarily pauses HAUL_ANIMALS on
+--       excluded workers (state.suppressed_haul) and enables it on eligible
+--       snatchers who have it off (state.boosted_haul), restoring both once
+--       snatches clear.
 --
 -- OUR OWN CIV'S VISITORS (2026-12-05):
 --   A snatch is quiet ('own_snatch') only for a fort member
@@ -233,48 +248,478 @@ end
 
 HAUL_ANIMAL = df.unit_labor.HAUL_ANIMALS
 
-function is_excluded_snatcher(w)
-    if not w then return false end
-    if not slavery.get_slaves_snatch() and slavery.is_slave(w) then return true end
-    if not slavery.get_beasts_snatch() and not slavery.is_slave(w) and w.flags1.tame then return true end
+-- Unused high bit in df.work_detail_flags (DF uses bits 0..3 only; 0x1404381c0
+-- preserves bits 4..31). Keeps the detail tracked across renames & reorders.
+local SNATCH_WD_BIT = 30
+local SNATCH_WD_DEFAULT_NAME = 'Snatchers'
+
+local function wd_has_unit(wd, uid)
+    if not wd or not wd.assigned_units then return false end
+    for _, id in ipairs(wd.assigned_units) do
+        if id == uid then return true end
+    end
     return false
 end
 
-function restore_suppressed_haul()
-    if not HAUL_ANIMAL or not slavery.state.suppressed_haul then return false end
-    local changed = false
-    for uid_str in pairs(slavery.state.suppressed_haul) do
-        local u = df.unit.find(tonumber(uid_str))
-        if u and not dfhack.units.isDead(u) then
-            u.status.labors[HAUL_ANIMAL] = true
+function find_snatch_work_detail()
+    local li = df.global.plotinfo and df.global.plotinfo.labor_info
+    local wds = li and li.work_details
+    if not wds then return nil end
+
+    -- 1. Primary lookup: tagged flag bit (survives rename & reorder).
+    for _, w in ipairs(wds) do
+        if w.flags[SNATCH_WD_BIT] then
+            if slavery.state.snatch_wd_name ~= w.name then
+                slavery.state.snatch_wd_name = w.name
+            end
+            return w
         end
-        slavery.state.suppressed_haul[uid_str] = nil
+    end
+
+    -- 2. Fallback: saved name or default 'Snatchers' (adopts pre-existing detail).
+    local saved_name = slavery.state.snatch_wd_name or SNATCH_WD_DEFAULT_NAME
+    for _, w in ipairs(wds) do
+        if w.name == saved_name or w.name == SNATCH_WD_DEFAULT_NAME then
+            w.flags[SNATCH_WD_BIT] = true
+            slavery.state.snatch_wd_name = w.name
+            return w
+        end
+    end
+    return nil
+end
+
+-- Ensures the vanilla "Snatchers" Work Detail exists in goblin forts.
+-- Returns true when a new detail was created or state metadata changed.
+function ensure_snatch_work_detail()
+    if not slavery.goblin_fort or not dfhack.isMapLoaded() then return false end
+    local prev_name = slavery.state.snatch_wd_name
+    local existing = find_snatch_work_detail()
+    if existing then
+        return slavery.state.snatch_wd_name ~= prev_name
+    end
+    local li = df.global.plotinfo and df.global.plotinfo.labor_info
+    local wds = li and li.work_details
+    if not wds then return false end
+    local d = df.work_detail:new()
+    d.name = SNATCH_WD_DEFAULT_NAME
+    d.icon = df.work_detail_icon_type.HUNTERS
+    d.flags.no_modify = true
+    d.flags.cannot_be_everybody = false
+    d.flags.mode = df.work_detail_mode.EverybodyDoesThis
+    d.flags[SNATCH_WD_BIT] = true
+    wds:insert('#', d)
+    slavery.state.snatch_wd_name = d.name
+    return true
+end
+
+function can_unit_snatch(u, wd)
+    if not u or not slavery.is_fort_member(u) or not slavery.is_living_sapient(u) then
+        return false
+    end
+    if u.profession == df.profession.BABY or u.profession == df.profession.CHILD then
+        return false
+    end
+    wd = wd or find_snatch_work_detail()
+    if not wd then return true end
+    local mode = wd.flags.mode
+    if mode == df.work_detail_mode.NobodyDoesThis then
+        return false
+    elseif mode == df.work_detail_mode.OnlySelectedDoesThis then
+        return wd_has_unit(wd, u.id)
+    end
+    -- EverybodyDoesThis (or Default): mirrors 0x140442370 — everyone except
+    -- units locked to assigned jobs (unless explicitly assigned here).
+    if wd_has_unit(wd, u.id) then return true end
+    return not u.flags4.only_do_assigned_jobs
+end
+
+function is_excluded_snatcher(w)
+    if not w then return false end
+    return not can_unit_snatch(w)
+end
+
+-- True if at least one living, available fort worker is allowed to snatch.
+function has_eligible_snatcher(exclude_uid)
+    local wd = find_snatch_work_detail()
+    if wd and wd.flags.mode == df.work_detail_mode.NobodyDoesThis then
+        return false
+    end
+    local our_civ = df.global.plotinfo.civ_id
+    for _, c in ipairs(df.global.world.units.active) do
+        if c.id ~= exclude_uid and c.civ_id == our_civ
+            and not dfhack.units.isDead(c) and not c.flags1.caged and not c.flags1.chained
+            and not slavery.is_incapacitated(c)
+            and not slavery.state.snatch_marks[tostring(c.id)]
+            and can_unit_snatch(c, wd) then
+            return true
+        end
+    end
+    return false
+end
+
+function snatchers_status()
+    local wd = find_snatch_work_detail()
+    if not wd then return 'none' end
+    local mode = wd.flags.mode
+    if mode == df.work_detail_mode.NobodyDoesThis then
+        return 'nobody'
+    elseif mode == df.work_detail_mode.OnlySelectedDoesThis then
+        return ('%d selected'):format(#wd.assigned_units)
+    end
+    return 'everybody'
+end
+
+-- ==========================================
+-- SNATCHER SKILL XP & PROFESSION (53.17: 0x141101600, 0x14138c220, 0x141354600)
+-- ==========================================
+-- Civilian skill IDs read by DF's profession picker (0x14138c220).
+local CIV_PROF_SKILLS = {}
+for _, rng in ipairs({
+    { 0, 36 }, { 46, 48 }, { 54, 54 }, { 56, 56 }, { 58, 61 }, { 63, 68 },
+    { 73, 75 }, { 107, 113 }, { 115, 115 }, { 131, 132 }, { 135, 136 },
+}) do
+    for id = rng[1], rng[2] do CIV_PROF_SKILLS[id] = true end
+end
+
+local RANGER_GROUP_OTHERS = {
+    [df.job_skill.ANIMALTRAIN]    = true,
+    [df.job_skill.ANIMALCARE]     = true,
+    [df.job_skill.DISSECT_VERMIN] = true,
+    [df.job_skill.TRAPPING]       = true,
+}
+
+-- Mirrors 0x141354600's civilian profession switch (never overwrites military,
+-- BABY/CHILD, TRAINED_WAR/TRAINED_HUNTER, or THIEF).
+local function is_civilian_promotable_prof(p)
+    return (p >= 0 and p <= 73) or p == 102 or (p >= 111 and p <= 128) or p == 134
+end
+
+-- Faithfully mirrors DF's skill XP adder (0x141101600): CAN_LEARN gate,
+-- caste skill_rates scaling, rust clearing, and (rating + 5) * 100 level-ups.
+function add_skill_xp(u, skill_id, amount)
+    if not u or skill_id == nil or skill_id < 0 or not amount or amount <= 0 then
+        return false
+    end
+    if dfhack.units.isDead(u) or not slavery.caste_flag(u, 'CAN_LEARN') then
+        return false
+    end
+    if u.mood == 8 then return false end
+    local soul = u.status and u.status.current_soul
+    if not soul or not soul.skills then return false end
+
+    local rate = 100
+    pcall(function()
+        local caste = df.global.world.raws.creatures.all[u.race].caste[u.caste]
+        local sr = caste and caste.misc and caste.misc.skill_rates
+        if sr and skill_id < #sr and type(sr[skill_id]) == 'number' then
+            rate = sr[skill_id]
+        end
+    end)
+    if rate < 0 then return false end
+    if rate ~= 100 then
+        amount = math.floor(amount * rate / 100 + 0.5)
+        if amount <= 0 then return false end
+    end
+
+    local skills = soul.skills
+    local sk = nil
+    local ins_idx = #skills
+    for i = 0, #skills - 1 do
+        local s = skills[i]
+        if s.id == skill_id then
+            sk = s
+            break
+        elseif s.id > skill_id then
+            ins_idx = i
+            break
+        end
+    end
+
+    local leveled = false
+    if not sk then
+        sk = df.unit_skill:new()
+        sk.id = skill_id
+        sk.rating = 0
+        sk.experience = amount
+        local rating, exp = 0, amount
+        while exp >= (rating + 5) * 100 do
+            exp = exp - (rating + 5) * 100
+            if rating < 3000 then
+                rating = rating + 1
+                leveled = true
+            else
+                break
+            end
+        end
+        sk.rating = rating
+        sk.experience = exp
+        skills:insert(ins_idx, sk)
+        return leveled
+    end
+
+    sk.unused_counter = 0
+    if sk.rust_counter > 0 then sk.rust_counter = sk.rust_counter - 1 end
+    if sk.demotion_counter > 0 then sk.demotion_counter = sk.demotion_counter - 1 end
+    if sk.rusty > 0 then
+        local cut = math.floor(amount / 2) + 1
+        local dr = math.floor(cut / 10) + 1
+        if sk.rusty < dr then
+            cut = sk.rusty * 10 - 10
+            dr = sk.rusty
+        end
+        sk.rusty = sk.rusty - dr
+        amount = amount - cut
+    end
+    if amount <= 0 then return false end
+
+    local rating = sk.rating
+    local exp = sk.experience + amount
+    while exp >= (rating + 5) * 100 do
+        exp = exp - (rating + 5) * 100
+        if rating < 3000 then
+            rating = rating + 1
+            leveled = true
+        else
+            break
+        end
+    end
+    sk.rating = rating
+    sk.experience = exp
+    return leveled
+end
+
+local function snatcher_display_name(u)
+    local vn = dfhack.units.getVisibleName(u)
+    if vn and vn.has_name then
+        local s = dfhack.translation.translateName(vn)
+        if s and s ~= '' then return s end
+    end
+    return slavery.unit_name(u)
+end
+
+-- Promotes a fort member to Hunting-colored Snatcher when SNEAK is their
+-- leading civilian skill (matching 0x14138c220 / 0x141354600). Never touches
+-- slaves, military units, location occupations, or player-typed titles.
+local function try_promote_snatcher(u)
+    if not u or dfhack.units.isDead(u) or slavery.is_slave(u) then return false end
+    if not slavery.is_fort_member(u) or not slavery.is_living_sapient(u) then return false end
+    if not is_civilian_promotable_prof(u.profession) then return false end
+    if u.occupations and #u.occupations > 0 then return false end
+    local soul = u.status and u.status.current_soul
+    if not soul or not soul.skills then return false end
+
+    local best_id, best_r = -1, 0
+    local max_other_ranger = 0
+    for _, s in ipairs(soul.skills) do
+        local id, r = s.id, s.rating
+        if CIV_PROF_SKILLS[id] and r > best_r then
+            best_id, best_r = id, r
+        end
+        if RANGER_GROUP_OTHERS[id] and r > max_other_ranger then
+            max_other_ranger = r
+        end
+    end
+    if best_id ~= df.job_skill.SNEAK or best_r < 1 then return false end
+
+    local want_prof = (max_other_ranger > math.floor(best_r / 2))
+        and df.profession.RANGER or df.profession.HUNTER
+    local changed = false
+    if u.profession ~= want_prof then
+        u.profession = want_prof
+        u.flags4.any_texture_must_be_refreshed = true
+        u.flags4.portrait_must_be_refreshed = true
+        if u.hist_figure_id >= 0 then
+            local hf = df.historical_figure.find(u.hist_figure_id)
+            if hf then pcall(function() hf.profession = want_prof end) end
+        end
         changed = true
+    end
+
+    -- Keep active Hunters labeled Hunter unless explicitly assigned to Snatchers.
+    local wd = find_snatch_work_detail()
+    local explicit_snatcher = wd ~= nil and wd_has_unit(wd, u.id)
+    local active_hunter = u.status.labors[df.unit_labor.HUNT] and not explicit_snatcher
+    if not active_hunter and (u.custom_profession or '') == '' then
+        u.custom_profession = 'Snatcher'
+        slavery.state.snatcher_titled[tostring(u.id)] = true
+        local msg = snatcher_display_name(u) .. ' has become a Snatcher.'
+        local x, y, z = dfhack.units.getPosition(u)
+        local pos = x and xyz2pos(x, y, z) or xyz2pos(-30000, -30000, -30000)
+        local ok = pcall(dfhack.gui.showAutoAnnouncement,
+            df.announcement_type.PROFESSION_CHANGES, pos, msg, COLOR_GREY, false)
+        if ok then
+            print(dfhack.df2console('playing_goblins: ' .. msg))
+        else
+            slavery.announce(msg, COLOR_GREEN)
+        end
+        changed = true
+    end
+    return changed
+end
+
+function award_snatch_grab_xp(snatcher, kind)
+    if not snatcher or dfhack.units.isDead(snatcher) then return end
+    local sneak_xp, wres_xp = 100, 30
+    if kind == 'contested' then
+        sneak_xp, wres_xp = 150, 100
+    elseif kind == 'failed' then
+        sneak_xp, wres_xp = 40, 50
+    end
+    add_skill_xp(snatcher, df.job_skill.SNEAK, sneak_xp)
+    add_skill_xp(snatcher, df.job_skill.WRESTLING, wres_xp)
+    if kind ~= 'failed' then try_promote_snatcher(snatcher) end
+end
+
+function award_snatch_struggle_xp(snatcher, victim, escaped)
+    if snatcher and not dfhack.units.isDead(snatcher) then
+        add_skill_xp(snatcher, df.job_skill.WRESTLING, 40)
+        add_skill_xp(snatcher, df.job_skill.MELEE_COMBAT, 20)
+        if not escaped then
+            add_skill_xp(snatcher, df.job_skill.SNEAK, 25)
+            try_promote_snatcher(snatcher)
+        end
+    end
+    if victim and not dfhack.units.isDead(victim) then
+        add_skill_xp(victim, df.job_skill.WRESTLING, 40)
+        add_skill_xp(victim, df.job_skill.MELEE_COMBAT, 20)
+    end
+end
+
+local function find_nearby_snatcher_at_cage(victim)
+    local vx, vy, vz = dfhack.units.getPosition(victim)
+    if not vx then return nil end
+    local wd = find_snatch_work_detail()
+    local best, best_d = nil, nil
+    for _, c in ipairs(df.global.world.units.active) do
+        if c.id ~= victim.id and not dfhack.units.isDead(c)
+            and not c.flags1.caged and not c.flags1.chained
+            and not slavery.is_incapacitated(c)
+            and can_unit_snatch(c, wd) then
+            local cx, cy, cz = dfhack.units.getPosition(c)
+            if cx and cz == vz then
+                local d = math.max(math.abs(cx - vx), math.abs(cy - vy))
+                if d <= 3 and (not best_d or d < best_d) then
+                    best, best_d = c, d
+                end
+            end
+        end
+    end
+    return best
+end
+
+function award_snatch_caged_xp(victim, rec)
+    local snatcher = (rec and rec.snatcher_id) and df.unit.find(rec.snatcher_id) or nil
+    if not snatcher or dfhack.units.isDead(snatcher) then
+        snatcher = find_nearby_snatcher_at_cage(victim)
+    end
+    if not snatcher then return end
+    if rec and rec.grab_xp_given then
+        add_skill_xp(snatcher, df.job_skill.SNEAK, 100)
+    else
+        add_skill_xp(snatcher, df.job_skill.SNEAK, 200)
+        add_skill_xp(snatcher, df.job_skill.WRESTLING, 30)
+    end
+    try_promote_snatcher(snatcher)
+end
+
+-- Clears mod-applied 'Snatcher' titles if DF later promotes the unit to
+-- another profession (e.g. military or higher craft skill) or if enslaved.
+function sync_snatcher_titles()
+    if not slavery.state.snatcher_titled then return false end
+    local changed = false
+    for key in pairs(slavery.state.snatcher_titled) do
+        local u = df.unit.find(tonumber(key))
+        if not u or dfhack.units.isDead(u) then
+            slavery.state.snatcher_titled[key] = nil
+            changed = true
+        elseif (u.custom_profession or '') ~= 'Snatcher' or slavery.is_slave(u) then
+            slavery.state.snatcher_titled[key] = nil
+            changed = true
+        elseif u.profession ~= df.profession.HUNTER and u.profession ~= df.profession.RANGER then
+            u.custom_profession = ''
+            slavery.state.snatcher_titled[key] = nil
+            changed = true
+        end
+    end
+    return changed
+end
+
+local function scrub_saved_haul(tbl, key)
+    local saved = tbl and tbl[key]
+    if not saved then return end
+    for i = #saved, 1, -1 do
+        if saved[i] == HAUL_ANIMAL then table.remove(saved, i) end
+    end
+end
+
+function restore_suppressed_haul()
+    if not HAUL_ANIMAL then return false end
+    local changed = false
+    if slavery.state.suppressed_haul then
+        for uid_str in pairs(slavery.state.suppressed_haul) do
+            local u = df.unit.find(tonumber(uid_str))
+            if u and not dfhack.units.isDead(u) then
+                u.status.labors[HAUL_ANIMAL] = true
+            end
+            slavery.state.suppressed_haul[uid_str] = nil
+            changed = true
+        end
+    end
+    if slavery.state.boosted_haul then
+        for uid_str in pairs(slavery.state.boosted_haul) do
+            local u = df.unit.find(tonumber(uid_str))
+            if u and not dfhack.units.isDead(u) then
+                u.status.labors[HAUL_ANIMAL] = false
+            end
+            scrub_saved_haul(slavery.state.deployed_labors, uid_str)
+            scrub_saved_haul(slavery.state.training_labors, uid_str)
+            slavery.state.boosted_haul[uid_str] = nil
+            changed = true
+        end
     end
     return changed
 end
 
 sync_snatch_haul_suppression = function()
     if not HAUL_ANIMAL or not slavery.goblin_fort then return false end
-    local snatch_active = (next(slavery.state.snatch_marks) ~= nil)
-    if not snatch_active or (slavery.get_slaves_snatch() and slavery.get_beasts_snatch()) then
+    if next(slavery.state.snatch_marks) == nil then
         return restore_suppressed_haul()
     end
+    local wd = find_snatch_work_detail()
+    if not wd then return restore_suppressed_haul() end
+
     local our_civ = df.global.plotinfo.civ_id
     local changed = false
     for _, u in ipairs(df.global.world.units.active) do
-        if u.civ_id == our_civ and not dfhack.units.isDead(u) then
+        if u.civ_id == our_civ and not dfhack.units.isDead(u)
+            and slavery.is_fort_member(u) and slavery.is_living_sapient(u) then
             local key = tostring(u.id)
-            if is_excluded_snatcher(u) then
-                if u.status.labors[HAUL_ANIMAL] then
+            if not can_unit_snatch(u, wd) then
+                if slavery.state.boosted_haul[key] then
+                    u.status.labors[HAUL_ANIMAL] = false
+                    scrub_saved_haul(slavery.state.deployed_labors, key)
+                    scrub_saved_haul(slavery.state.training_labors, key)
+                    slavery.state.boosted_haul[key] = nil
+                    changed = true
+                elseif u.status.labors[HAUL_ANIMAL] then
                     u.status.labors[HAUL_ANIMAL] = false
                     slavery.state.suppressed_haul[key] = true
                     changed = true
                 end
-            elseif slavery.state.suppressed_haul[key] then
-                u.status.labors[HAUL_ANIMAL] = true
-                slavery.state.suppressed_haul[key] = nil
-                changed = true
+            else
+                if slavery.state.suppressed_haul[key] then
+                    u.status.labors[HAUL_ANIMAL] = true
+                    slavery.state.suppressed_haul[key] = nil
+                    changed = true
+                elseif not u.status.labors[HAUL_ANIMAL]
+                    and not u.flags1.caged and not u.flags1.chained
+                    and not slavery.state.snatch_marks[key]
+                    and not slavery.state.deployed_labors[key]
+                    and not slavery.state.training_labors[key] then
+                    u.status.labors[HAUL_ANIMAL] = true
+                    slavery.state.boosted_haul[key] = true
+                    changed = true
+                end
             end
         end
     end
@@ -282,6 +727,13 @@ sync_snatch_haul_suppression = function()
         local u = df.unit.find(tonumber(uid_str))
         if not u or dfhack.units.isDead(u) then
             slavery.state.suppressed_haul[uid_str] = nil
+            changed = true
+        end
+    end
+    for uid_str in pairs(slavery.state.boosted_haul) do
+        local u = df.unit.find(tonumber(uid_str))
+        if not u or dfhack.units.isDead(u) then
+            slavery.state.boosted_haul[uid_str] = nil
             changed = true
         end
     end
@@ -474,14 +926,14 @@ function set_snatch(u, on)
     end
 
     local reason = cages.snatch_block_reason(u)
-    if reason == 'no_slave_master' then
-        slavery.announce('Appoint a slave master to snatch prisoners.', COLOR_LIGHTRED)
-        return false, 'Requires an appointed slave master.'
-    elseif reason == 'no_dungeon' then
+    if reason == 'no_dungeon' then
         slavery.announce('Designate a dungeon zone with built cages to snatch prisoners.', COLOR_LIGHTRED)
         return false, 'Requires a dungeon zone.'
     elseif reason == 'hostile' then
         return false, 'Target is hostile.'
+    elseif reason == 'no_snatchers' then
+        slavery.announce('Assign at least one worker to the Snatchers work detail first.', COLOR_LIGHTRED)
+        return false, 'No eligible snatchers assigned.'
     end
 
     local our_civ = df.global.plotinfo.civ_id
@@ -558,13 +1010,17 @@ local function watch_babies()
                 rec.grab_checked = true
                 changed = true
                 local mother, won = contest.mother_contest(snatcher, b)
+                rec.snatcher_id = snatcher.id
+                rec.grab_xp_given = true
                 if won then
                     slavery.hold_baby(b)
+                    award_snatch_grab_xp(snatcher, mother and 'contested' or 'helpless')
                     if mother then
                         slavery.announce(('%s tore %s from %s.'):format(slavery.unit_name(snatcher),
                             slavery.unit_name(b), slavery.unit_name(mother)), COLOR_YELLOW)
                     end
                 else
+                    award_snatch_grab_xp(snatcher, 'failed')
                     -- She keeps it: the snatch ends here, and an outsider's
                     -- party hears of it as for any outsider grab.
                     if rec.mode == 'snatching' and not rec.alerted then
@@ -751,7 +1207,7 @@ end
 
 -- Full scan (called every 20 ticks from poll): refreshes cached_hostiles.
 function check_downed_hostiles(reserved)
-    if not cages.has_slave_master() or not cages.has_dungeon_zone() then
+    if not cages.has_dungeon_zone() or not has_eligible_snatcher() then
         cached_hostiles = {}
         return false, false
     end
@@ -788,7 +1244,7 @@ end
 -- if no empty cage exists, and throttles pathing checks on unreachable units.
 local function tick_cached_hostiles()
     if #cached_hostiles == 0 then return false, false end
-    if not cages.has_slave_master() or not cages.has_dungeon_zone() then
+    if not cages.has_dungeon_zone() or not has_eligible_snatcher() then
         cached_hostiles = {}
         return false, false
     end

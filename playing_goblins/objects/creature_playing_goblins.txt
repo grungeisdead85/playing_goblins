@@ -15,8 +15,8 @@ What changed from vanilla
     removed  NO_DRINK, NO_EAT
     added    CARNIVORE (vanilla's BONECARN kept): meat only by default, with
              an omnivore switch on the Standing Orders screen
-    added    MAXAGE, SPOUSE_CONVERSION_TARGET, baby and child names
-    kept out STRANGE_MOODS (vanilla goblins never had it)
+    removed  MEMORY 5000 (vanilla immortality workaround; normal range now)
+    added    MAXAGE, SPOUSE_CONVERSION_TARGET, STRANGE_MOODS, baby and child names
 
 This changes every goblin in the world, not only the player's.
 
@@ -49,8 +49,9 @@ This changes every goblin in the world, not only the player's.
 	playing_goblins: spouses from other races can join the fort, as with
 	dwarves, humans and elves.
 	[SPOUSE_CONVERSION_TARGET]
-	playing_goblins: no STRANGE_MOODS, on purpose. No moods means no artifacts:
-	goblins are not master craftsmen.
+	playing_goblins: enabled so playable goblin forts can produce artifacts
+	(evil art modifiers and low creativity still keep their flavor distinct).
+	[STRANGE_MOODS]
 	[PERSONALITY:ANGER_PROPENSITY:25:75:100]
 	[PERSONALITY:HATE_PROPENSITY:25:75:100]
 	[PERSONALITY:VIOLENT:25:75:100]
@@ -128,7 +129,8 @@ This changes every goblin in the world, not only the player's.
 	[MENT_ATT_RANGE:WILLPOWER:700:1200:1400:1500:1600:1800:2500]             ++
 	[MENT_ATT_RANGE:CREATIVITY:0:400:600:750:800:900:1100]                   --
 	[MENT_ATT_RANGE:INTUITION:0:400:600:750:800:900:1100]                    --
-	[MENT_ATT_RANGE:MEMORY:5000:5000:5000:5000:5000:5000:5000]               max
+	playing_goblins: vanilla's MEMORY 5000 (immortality workaround) dropped
+	so memory uses DF's standard range alongside MAXAGE:50:70.
 	[MENT_ATT_RANGE:EMPATHY:0:100:200:300:400:450:500]                       ---
 	[MENT_ATT_RANGE:SOCIAL_AWARENESS:700:1200:1400:1500:1600:1800:2500]      ++
 	[BODY_SIZE:0:0:3000]

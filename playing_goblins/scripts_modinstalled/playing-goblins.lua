@@ -152,14 +152,6 @@ local SWITCHES = {
       goblin_only = true,
       get = function() return slavery.get_capture_downed_beasts() end,
       set = function(on) slavery.set_capture_downed_beasts(on) end },
-    { id = 'slaves_snatch', key = 'CUSTOM_CTRL_V', label = 'Slaves can snatch prisoners',
-      goblin_only = true,
-      get = function() return slavery.get_slaves_snatch() end,
-      set = function(on) slavery.set_slaves_snatch(on) end },
-    { id = 'beasts_snatch', key = 'CUSTOM_CTRL_B', label = 'Labor beasts can snatch prisoners',
-      goblin_only = true,
-      get = function() return slavery.get_beasts_snatch() end,
-      set = function(on) slavery.set_beasts_snatch(on) end },
     { id = 'war_uniform', label = 'War slave uniform:',
       goblin_only = true,
       dynamic_options = function()
@@ -580,20 +572,6 @@ function SlaveUnitAction:init()
             end,
         },
         widgets.Label{
-            view_id = 'snatch_nomaster',
-            frame = { t = 0, l = 0 },
-            text = {
-                { text = 'Snatch ', pen = COLOR_DARKGREY },
-                { text = '(no slave master)', pen = COLOR_BROWN },
-            },
-            visible = function()
-                local u = dfhack.gui.getSelectedUnit(true)
-                return engine_ready() and slavery.can_snatch(u)
-                    and slavery.get_snatch_mode(u) ~= 'hauling'
-                    and slavery.snatch_block_reason(u) == 'no_slave_master'
-            end,
-        },
-        widgets.Label{
             view_id = 'snatch_nodung',
             frame = { t = 0, l = 0 },
             text = {
@@ -647,6 +625,20 @@ function SlaveUnitAction:init()
                 return engine_ready() and slavery.can_snatch(u)
                     and slavery.get_snatch_mode(u) ~= 'hauling'
                     and slavery.snatch_block_reason(u) == 'unreachable'
+            end,
+        },
+        widgets.Label{
+            view_id = 'snatch_nosnatchers',
+            frame = { t = 0, l = 0 },
+            text = {
+                { text = 'Snatch prisoner ', pen = COLOR_DARKGREY },
+                { text = '(no snatchers)', pen = COLOR_BROWN },
+            },
+            visible = function()
+                local u = dfhack.gui.getSelectedUnit(true)
+                return engine_ready() and slavery.can_snatch(u)
+                    and slavery.get_snatch_mode(u) ~= 'hauling'
+                    and slavery.snatch_block_reason(u) == 'no_snatchers'
             end,
         },
     }

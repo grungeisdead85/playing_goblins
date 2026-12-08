@@ -88,8 +88,6 @@ local function default_state()
         -- only once the player turns it on in Standing Orders.
         capture_downed = false,
         capture_downed_beasts = false,
-        slaves_snatch = false,
-        beasts_snatch = false,
         -- [tostring(unit_id)] = { hf=, orig_civ=, orig_pop=, orig_prof=, name= }
         slaves = {},
         -- [tostring(unit_id)] = { hf=, orig_civ=, orig_pop=, orig_prof=, orig_prof_enum=, name= }
@@ -106,8 +104,14 @@ local function default_state()
         -- or { chain = chain id } off a chain: a prisoner on its way into the
         -- dungeon (cages.lua MOVING A PRISONER)
         moves = {},
-        -- [tostring(unit_id)] = true when HAUL_ANIMAL is temporarily paused during a snatch
+        -- [tostring(unit_id)] = true when HAUL_ANIMALS is temporarily paused during a snatch
         suppressed_haul = {},
+        -- [tostring(unit_id)] = true when HAUL_ANIMALS is temporarily enabled for a snatcher
+        boosted_haul = {},
+        -- Last known name of the Snatchers Work Detail (fallback if flag bit is ever cleared)
+        snatch_wd_name = 'Snatchers',
+        -- [tostring(unit_id)] = true for units titled 'Snatcher' by this mod
+        snatcher_titled = {},
         -- [tostring(unit_id)] = { labor_idx, ... } paused only while handler fights/hunts/marches
         deployed_labors = {},
         -- [tostring(unit_id)] = true so freed fort-born slaves are never auto-re-enslaved
@@ -154,6 +158,9 @@ local function load()
     state.detached_cages = state.detached_cages or {}
     state.moves = state.moves or {}
     state.suppressed_haul = state.suppressed_haul or {}
+    state.boosted_haul = state.boosted_haul or {}
+    state.snatch_wd_name = state.snatch_wd_name or 'Snatchers'
+    state.snatcher_titled = state.snatcher_titled or {}
     state.deployed_labors = state.deployed_labors or {}
     state.freed_ids = state.freed_ids or {}
     if state.war_uniform_id == nil then state.war_uniform_id = -1 end
@@ -196,25 +203,7 @@ function set_capture_downed_beasts(on)
     save()
 end
 
-function get_slaves_snatch()
-    return state.slaves_snatch and true or false
-end
-
-function set_slaves_snatch(on)
-    state.slaves_snatch = on and true or false
-    if snatching.sync_snatch_haul_suppression then snatching.sync_snatch_haul_suppression() end
-    save()
-end
-
-function get_beasts_snatch()
-    return state.beasts_snatch and true or false
-end
-
-function set_beasts_snatch(on)
-    state.beasts_snatch = on and true or false
-    if snatching.sync_snatch_haul_suppression then snatching.sync_snatch_haul_suppression() end
-    save()
-end
+-- Snatcher roster lives in DF's native Labor -> Work Details ("Snatchers").
 
 -- ==========================================
 -- HELPERS
@@ -584,6 +573,8 @@ local function poll()
             cages.remove_training_assignment(uid)
             feelings.clear_slave_runtime_mood(uid)
             state.deployed_labors[key] = nil
+            state.suppressed_haul[key] = nil
+            state.boosted_haul[key] = nil
             state.training[key] = nil
             state.training_labors[key] = nil
             state.slaves[key] = nil
@@ -824,6 +815,7 @@ local function poll()
             if u.flags1.caged and is_living_sapient(u) then
                 snatching.take_loose_babies(u)
             end
+            snatching.award_snatch_caged_xp(u, rec)
             state.stats.snatched = (state.stats.snatched or 0) + 1
             state.snatch_marks[key] = nil
             changed = true
@@ -845,6 +837,10 @@ local function poll()
             local broke_free, break_msg = false, nil
             if drg >= 0 then
                 local snatcher = df.unit.find(drg)
+                if rec.snatcher_id ~= drg then
+                    rec.snatcher_id = drg
+                    changed = true
+                end
                 if snatcher and not rec.slave_snatcher_felt and is_slave(snatcher) then
                     rec.slave_snatcher_felt = true
                     feelings.feel_slave_snatched_victim(snatcher, u)
@@ -852,14 +848,18 @@ local function poll()
                 end
                 if not rec.grab_checked then
                     rec.grab_checked = true
+                    rec.grab_xp_given = true
                     if contest.is_helpless_for_snatch(u) then
                         cages.strip_weapons(u)
                         rec.next_struggle = now_ticks() + contest.STRUGGLE_INTERVAL
+                        if snatcher then snatching.award_snatch_grab_xp(snatcher, 'helpless') end
                     elseif snatcher and not contest.snatch_grab_succeeds(snatcher, u) then
                         broke_free = true
                         break_msg = unit_name(u) .. ' fought off ' .. unit_name(snatcher) .. '!'
+                        snatching.award_snatch_grab_xp(snatcher, 'failed')
                     else
                         rec.next_struggle = now_ticks() + contest.STRUGGLE_INTERVAL
+                        if snatcher then snatching.award_snatch_grab_xp(snatcher, 'contested') end
                     end
                     changed = true
                 elseif snatcher and not contest.is_helpless_for_snatch(u)
@@ -904,12 +904,23 @@ local function poll()
             local drg = (u.relationship_ids and u.relationship_ids.Dragger) or -1
             local unc = (u.counters and u.counters.unconscious) or 0
             local broke_free, break_msg = false, nil
-            if drg >= 0 and not rec.slave_snatcher_felt then
+            if drg >= 0 then
                 local snatcher = df.unit.find(drg)
-                if snatcher and is_slave(snatcher) then
-                    rec.slave_snatcher_felt = true
-                    feelings.feel_slave_snatched_victim(snatcher, u)
-                    changed = true
+                if snatcher and is_fort_member(snatcher) then
+                    if rec.snatcher_id ~= drg then
+                        rec.snatcher_id = drg
+                        changed = true
+                    end
+                    if not rec.grab_xp_given then
+                        rec.grab_xp_given = true
+                        snatching.award_snatch_grab_xp(snatcher, 'helpless')
+                        changed = true
+                    end
+                    if not rec.slave_snatcher_felt and is_slave(snatcher) then
+                        rec.slave_snatcher_felt = true
+                        feelings.feel_slave_snatched_victim(snatcher, u)
+                        changed = true
+                    end
                 end
             end
             if rec.mode == 'hauling' and rec.pacified and not rec.explicit then
@@ -1006,8 +1017,10 @@ local function poll()
     -- 1e-train. War/hunting slave barracks demonstrations, sparring, drills, archery.
     if training.poll() then changed = true end
 
-    -- 3a. Sync HAUL_ANIMALS suppression for excluded slave/beast snatchers.
+    -- 3a. Keep the Snatchers Work Detail present, sync HAUL_ANIMALS gating, and reconcile titles.
+    if snatching.ensure_snatch_work_detail() then changed = true end
     if snatching.sync_snatch_haul_suppression() then changed = true end
+    if snatching.sync_snatcher_titles() then changed = true end
 
     -- 3b. Goblin waterfall-of-cruelty thoughts, mist neutralization, and slave torment.
     feelings.poll_goblin_cruelty()
@@ -1052,6 +1065,7 @@ function start()
     goblin_fort = read_goblin_fort()
     if goblin_fort then
         breaking.reapply_slaves()
+        if snatching.ensure_snatch_work_detail() then save() end
         training.start_watch()
         repeatUtil.scheduleEvery(REPEAT_KEY, POLL_TICKS, 'ticks', function()
             local ok, err = xpcall(poll, debug.traceback)
@@ -1092,14 +1106,13 @@ function status()
     for _ in pairs(state.slaves) do n = n + 1 end
     for _ in pairs(state.breaking) do b = b + 1 end
     for _ in pairs(state.snatch_marks) do m = m + 1 end
-    return ('slave master %s, dungeon %s, training zone %s; slaves %d, breaking %d, snatch marks %d, snatch incapacitated sapients %s / beasts %s, haulers slaves=%s beasts=%s; totals: %d enslaved, %d freed, %d snatched'):format(
+    return ('slave master %s, dungeon %s, training zone %s; slaves %d, breaking %d, snatch marks %d, snatch incapacitated sapients %s / beasts %s, snatchers %s; totals: %d enslaved, %d freed, %d snatched'):format(
         cages.has_slave_master() and 'yes' or 'no',
         cages.has_dungeon_zone() and 'yes' or 'no',
         cages.has_animal_training_zone() and 'yes' or 'no',
         n, b, m,
         get_capture_downed() and 'on' or 'off',
         get_capture_downed_beasts() and 'on' or 'off',
-        get_slaves_snatch() and 'on' or 'off',
-        get_beasts_snatch() and 'on' or 'off',
+        snatching.snatchers_status(),
         state.stats.enslaved or 0, state.stats.freed or 0, state.stats.snatched or 0)
 end

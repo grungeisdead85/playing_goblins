@@ -64,7 +64,8 @@
 -- ==========================================
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
-local slavery = reqscript('internal/playing_goblins/slavery')
+local slavery   = reqscript('internal/playing_goblins/slavery')
+local snatching = reqscript('internal/playing_goblins/slavery/snatching')
 
 local function cage_item_of(b)
     for _, ci in ipairs(b.contained_items) do
@@ -399,9 +400,9 @@ end
 function snatch_block_reason(u)
     if not u then return 'no_cage' end
     if slavery.get_snatch(u) then return nil end
-    if not has_slave_master() then return 'no_slave_master' end
     if not has_dungeon_zone() then return 'no_dungeon' end
     if slavery.is_hostile(u) then return 'hostile' end
+    if not snatching.has_eligible_snatcher(u.id) then return 'no_snatchers' end
     if not assigned_cage_of(u.id) then
         local cage, fail = find_free_cage(u)
         if not cage then return fail or 'no_cage' end

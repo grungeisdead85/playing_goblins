@@ -48,7 +48,8 @@
 -- ==========================================
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
-local slavery = reqscript('internal/playing_goblins/slavery')
+local slavery   = reqscript('internal/playing_goblins/slavery')
+local snatching = reqscript('internal/playing_goblins/slavery/snatching')
 
 -- Ticks between escape rolls while a snatch or haul is under way (poll()
 -- section 2, slavery.lua).
@@ -400,10 +401,9 @@ function escape_chance(snatcher, victim)
     return math.max(0.0, math.min(0.85, 0.25 - diff / 140))
 end
 
--- Each struggle to break free costs both sides 40 exhaustion, as DF's own
--- does (0x140660a1e); NOEXERT creatures never tire. DF's struggle also
--- teaches both WRESTLING and MELEE_COMBAT, but DFHack has no Lua call that
--- adds experience the way DF does, so that part is left out.
+-- Each struggle to break free costs both sides 40 exhaustion (0x140660a1e)
+-- and teaches WRESTLING and MELEE_COMBAT (0x1406604F0 -> 0x141101600);
+-- NOEXERT creatures never tire.
 local function struggle_exertion(u)
     if not slavery.caste_flag(u, 'NOEXERT') then
         u.counters2.exhaustion = (u.counters2.exhaustion or 0) + 40
@@ -420,8 +420,9 @@ function snatch_escape_succeeds(snatcher, victim)
     local chance = escape_chance(snatcher, victim)
     struggle_exertion(snatcher)
     struggle_exertion(victim)
-    if chance <= 0 then return false end
-    return math.random() < chance
+    local escaped = (chance > 0) and (math.random() < chance) or false
+    snatching.award_snatch_struggle_xp(snatcher, victim, escaped)
+    return escaped
 end
 
 -- ==========================================

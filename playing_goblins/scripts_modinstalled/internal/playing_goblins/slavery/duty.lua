@@ -260,11 +260,15 @@ function enforce_combat_slave_duty(u)
             and handler.job.current_job.job_type == df.job_type.Hunt
         local keep_hunt = deployed and fol_hunt and (u.status.labors[hunt_labor] and true or false)
         if release_slave_job(u, u.job.current_job, keep_hunt) then
+            local boosted = slavery.state.boosted_haul and slavery.state.boosted_haul[key]
+            if boosted then slavery.state.boosted_haul[key] = nil end
             if not slavery.state.deployed_labors[key] then
                 local saved = {}
                 for i = 0, #u.status.labors - 1 do
                     if i ~= hunt_labor and u.status.labors[i] then
-                        saved[#saved + 1] = i
+                        if not (boosted and i == snatching.HAUL_ANIMAL) then
+                            saved[#saved + 1] = i
+                        end
                         u.status.labors[i] = false
                     end
                 end
