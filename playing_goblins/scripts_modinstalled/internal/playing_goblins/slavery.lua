@@ -283,8 +283,18 @@ function is_hostile(u)
     if f1.marauder or f1.active_invader or f1.invades or f1.hidden_ambusher then
         return true
     end
+    if u.flags4 and u.flags4.agitated_wilderness_creature then
+        return true
+    end
     if u.invasion_id >= 0 and u.civ_id ~= df.global.plotinfo.civ_id then
         return true
+    end
+    if not is_fort_member(u) then
+        local opp_id = u.opponent and u.opponent.unit_id or -1
+        if opp_id >= 0 then
+            local opp = df.unit.find(opp_id)
+            if opp and is_fort_member(opp) then return true end
+        end
     end
     return false
 end
@@ -329,18 +339,52 @@ function is_asleep(u)
     return x ~= nil and x == j.pos.x and y == j.pos.y and z == j.pos.z
 end
 
+-- Mirrors DF's wound-pain sum (FUN_14136d0f0) before DF zeroes u.counters.pain
+-- whenever u.counters.unconscious > 0.
+local function latent_wound_pain(u)
+    if not u or caste_flag(u, 'NOPAIN') then return 0 end
+    local p = u.counters.pain or 0
+    if p > 0 or (u.counters.unconscious or 0) <= 0 then return p end
+    local total = 0
+    local wounds = u.body and u.body.wounds
+    if wounds then
+        for _, w in ipairs(wounds) do
+            if (w.pain or 0) > 0 then total = total + w.pain end
+            if w.parts then
+                for _, part in ipairs(w.parts) do
+                    if (part.pain or 0) > 0 then total = total + part.pain end
+                end
+            end
+            if total >= 200 then return 200 end
+        end
+    end
+    return total
+end
+
+-- Mirrors DF's stand check (FUN_141344920): working stance limbs must exceed
+-- half of max (<= 1/2 for bipeds, <= 2/4 for quadrupeds). Requiring on_ground
+-- avoids false positives on crutched units that are still standing.
+local function cannot_stand(u)
+    local smax = u and u.status2 and u.status2.limbs_stand_max or 0
+    if smax <= 0 then return false end
+    return (u.status2.limbs_stand_count or 0) <= math.floor(smax / 2)
+        and u.flags1.on_ground == true
+end
+
+local function severe_blood_loss(u)
+    local b = u and u.body
+    local bmax = b and b.blood_max or 0
+    return bmax > 0 and (b.blood_count or bmax) * 100 < bmax * 60
+end
+
 -- Incapacitated enough to spare and haul in combat (covers war spiders too).
--- The thresholds are the ones tested in play (2026-12-01/12-02), looser than
--- DF's own incapacitation (webbed 10+, paralysis 100+; is_incapacitated) on
--- purpose: any web or 75+ paralysis from a war spider stops the fight.
--- A knockout counts once 250+ ticks remain: a short one (a 183-tick
--- exhaustion faint in testing) is over before the haul. A knockout from a
--- blow is 350 to 699 ticks (0x1413d8a62), so it counts at once, and a
--- sleeper (counter held at 2) is not taken for downed.
--- Predators, bosses, and large non-sapients (>= 15000 size_cur) need one of
--- those three, so boss fights don't stall while the beast is still awake and
--- biting. Kept strict by design (2026-12-02): a wildlife capture should feel
--- earned, not guaranteed.
+-- An intact knockout still requires 250+ ticks so brief healthy exhaustion
+-- faints don't send snatchers for targets that pop back up before arrival.
+-- A shorter knockout (unc > 0, not asleep) counts only when the creature is
+-- already physically wrecked: unable to stand (FUN_141344920), pain-shocked
+-- (>= 100 latent wound pain, which DF masks out while unconscious), or past
+-- 40% blood loss. Awake predators, bosses, and large beasts (>= 15000 size_cur)
+-- stay in combat so soldiers don't walk away while they are still biting.
 function is_downed(u)
     if not u then return false end
     if u.profession == df.profession.BABY then return true end
@@ -348,13 +392,19 @@ function is_downed(u)
     local web = u.counters.webbed or 0
     local par = u.counters2.paralysis or 0
     if unc >= 250 or par >= 75 or web > 0 then return true end
+
+    local crippled = cannot_stand(u)
+    local pain = latent_wound_pain(u)
+
+    if unc > 0 and not is_asleep(u) then
+        if crippled or pain >= 100 or severe_blood_loss(u) then
+            return true
+        end
+    end
+
     if not caste_flag(u, 'CAN_LEARN') and is_predator_or_large_beast(u) then
         return false
     end
-    local pain = caste_flag(u, 'NOPAIN') and 0 or (u.counters.pain or 0)
-    local crippled = u.status2.limbs_stand_max > 0
-        and u.status2.limbs_stand_count == 0
-    if unc > 0 and (pain >= 50 or crippled) then return true end
     if caste_flag(u, 'CAN_LEARN') and pain >= 100 then return true end
     if crippled then return true end
     return false

@@ -1128,9 +1128,10 @@ local function is_confirmed_downed(u)
         downed_streak[u.id] = nil
         return false
     end
-    -- Downed past doubt: a lasting knockout, any web, paralysis 75+ (the
-    -- thresholds tested in play, slavery.is_downed), or a sapient in extreme pain.
-    if (u.counters.unconscious or 0) >= 250
+    -- Downed past doubt: any knockout that passed slavery.is_downed() (250+
+    -- ticks, or unconscious + crippled/pain-shocked/severe blood loss), any
+    -- web, paralysis 75+, or a sapient in extreme pain.
+    if ((u.counters.unconscious or 0) > 0 and not slavery.is_asleep(u))
         or (u.counters.webbed or 0) > 0
         or (u.counters2.paralysis or 0) >= 75
         or (slavery.caste_flag(u, 'CAN_LEARN') and not slavery.caste_flag(u, 'NOPAIN')
@@ -1312,6 +1313,7 @@ local function guard_pacified_hauls()
                     u.flags1.marauder = false
                     u.flags1.active_invader = false
                     u.flags1.invades = false
+                    if u.flags4 then u.flags4.agitated_wilderness_creature = false end
                     u.invasion_id = -1
                     if #u.activities > 0 then cages.remove_from_conflicts(u) end
                     if u.opponent and u.opponent.unit_id >= 0 then u.opponent.unit_id = -1 end

@@ -396,12 +396,42 @@ function enslave_block_reason(u)
     return nil
 end
 
+local function in_combat_with_fort(u)
+    if not u or slavery.is_fort_member(u) then return false end
+    local uid = u.id
+    for _, sq in ipairs(df.global.world.squads.all) do
+        for _, ord in ipairs(sq.orders) do
+            if df.squad_order_kill_listst:is_instance(ord) then
+                for _, id in ipairs(ord.units) do
+                    if id == uid then return true end
+                end
+            end
+        end
+        for _, pos in ipairs(sq.positions) do
+            for _, ord in ipairs(pos.orders) do
+                if df.squad_order_kill_listst:is_instance(ord) then
+                    for _, id in ipairs(ord.units) do
+                        if id == uid then return true end
+                    end
+                end
+            end
+        end
+    end
+    for _, a in ipairs(df.global.world.units.active) do
+        if a.id ~= uid and not dfhack.units.isDead(a) and slavery.is_fort_member(a)
+            and a.opponent and a.opponent.unit_id == uid then
+            return true
+        end
+    end
+    return false
+end
+
 -- Nil when u can be toggled for snatching; otherwise reason code.
 function snatch_block_reason(u)
     if not u then return 'no_cage' end
     if slavery.get_snatch(u) then return nil end
     if not has_dungeon_zone() then return 'no_dungeon' end
-    if slavery.is_hostile(u) then return 'hostile' end
+    if slavery.is_hostile(u) or in_combat_with_fort(u) then return 'hostile' end
     if not snatching.has_eligible_snatcher(u.id) then return 'no_snatchers' end
     if not assigned_cage_of(u.id) then
         local cage, fail = find_free_cage(u)
@@ -938,6 +968,7 @@ function clear_hostile_and_visitor_flags(u)
     u.flags2.visitor = false
     u.flags2.visitor_uninvited = false
     u.flags2.resident = false
+    if u.flags4 then u.flags4.agitated_wilderness_creature = false end
     u.invasion_id = -1
     flush_rel_map(u)
 end
