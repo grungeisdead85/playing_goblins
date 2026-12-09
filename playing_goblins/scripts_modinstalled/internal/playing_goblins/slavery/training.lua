@@ -216,21 +216,90 @@ local function is_combat_slave(u)
         or u.profession == df.profession.TRAINED_HUNTER
 end
 
--- Former caravan/diplomat slaves remain in plotinfo.meeting_requests, which
--- makes DF's "Attend Meeting" cancel their activities on tick 1.
+local function erase_activity_ref(refs, act)
+    if not refs then return false end
+    local removed = false
+    for i = #refs - 1, 0, -1 do
+        local r = refs[i]
+        if r and r.type == df.specific_ref_type.ACTIVITY
+            and (act == nil or r.data.activity == act) then
+            refs:erase(i)
+            pcall(df.delete, r)
+            removed = true
+        end
+    end
+    return removed
+end
+
+-- Slaves don't get audiences with the Warband Leader/Chieftain. Stressed slaves
+-- generate u.status.complaints (MEET_WORKERS) and former diplomats can linger in
+-- plotinfo.meeting_requests; both spawn plotinfo.activities entries that hijack
+-- the slave (and noble) into "Attend Meeting". Mirrors DF's teardown (0x140e75780).
 local function clear_stale_meeting(u)
     if not u then return end
     pcall(function()
+        local comps = u.status and u.status.complaints
+        local has_comp = comps and #comps > 0
+        local has_meet = u.meeting and (u.meeting.state ~= 0
+            or u.meeting.target_entity ~= -1 or u.meeting.target_role ~= -1)
+        local has_ref = false
+        for _, r in ipairs(u.specific_refs) do
+            if r.type == df.specific_ref_type.ACTIVITY then has_ref = true; break end
+        end
         local mr = df.global.plotinfo.meeting_requests
+        local in_mr = false
         if mr then
             for i = #mr - 1, 0, -1 do
-                if mr[i] == u.id then mr:erase(i) end
+                if mr[i] == u.id then
+                    mr:erase(i)
+                    in_mr = true
+                end
             end
         end
-        if u.meeting and (u.meeting.target_entity ~= -1 or u.meeting.target_role ~= -1) then
+        if not (has_comp or has_meet or has_ref or in_mr) then return end
+
+        -- 1. Drop queued worker complaints so DF won't reschedule MEET_WORKERS.
+        if has_comp then
+            for i = #comps - 1, 0, -1 do
+                local c = comps[i]
+                comps:erase(i)
+                if c then pcall(df.delete, c) end
+            end
+        end
+
+        -- 2. Tear down any active meeting in plotinfo.activities (0x140e75780).
+        local acts = df.global.plotinfo.activities
+        if acts then
+            for i = #acts - 1, 0, -1 do
+                local act = acts[i]
+                if act and (act.unit_actor == u.id or act.unit_noble == u.id) then
+                    local actor = act.unit_actor >= 0 and df.unit.find(act.unit_actor) or nil
+                    local noble = act.unit_noble >= 0 and df.unit.find(act.unit_noble) or nil
+                    if actor then erase_activity_ref(actor.specific_refs, act) end
+                    if noble then erase_activity_ref(noble.specific_refs, act) end
+                    if act.place >= 0 then
+                        local bld = df.building.find(act.place)
+                        if bld then pcall(erase_activity_ref, bld.specific_refs, act) end
+                    end
+                    acts:erase(i)
+                    pcall(df.delete, act)
+                end
+            end
+        end
+
+        -- 3. Scrub any orphaned ACTIVITY ref on u, reset u.meeting, and halt
+        --    an active walk-to-meeting if u has no real job.
+        erase_activity_ref(u.specific_refs, nil)
+        if u.meeting then
             u.meeting.state = 0
             u.meeting.target_entity = -1
             u.meeting.target_role = -1
+        end
+        if not u.job.current_job and u.path then
+            u.path.goal = df.unit_path_goal.None
+            u.path.dest.x = -30000
+            u.path.dest.y = -30000
+            u.path.dest.z = -30000
         end
     end)
 end
@@ -1100,9 +1169,11 @@ function poll()
         if u and not slavery.state.training[key] and slavery.state.training_labors[key] then
             if restore_training_labors(u, key) then changed = true end
         end
-        if u and is_combat_slave(u) then
+        if u and not dfhack.units.isDead(u) then
             clear_stale_meeting(u)
-            purge_mismatched_ammo(u)
+            if is_combat_slave(u) then
+                purge_mismatched_ammo(u)
+            end
         end
         if u and is_combat_slave(u) and not slavery.state.training[key]
             and now >= (rejoin_cd[u.id] or 0) then
