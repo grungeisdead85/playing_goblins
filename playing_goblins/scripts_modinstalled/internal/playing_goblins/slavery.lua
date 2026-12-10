@@ -514,7 +514,7 @@ function can_enslave(u)
     if not goblin_fort or not is_living_sapient(u) or is_slave(u) or is_breaking(u) then
         return false
     end
-    return u.flags1.caged == true
+    return u.flags1.caged == true and not u.flags2.locked_in_for_trading
 end
 
 -- A living sapient prisoner on a chain, not a slave. It can be moved off

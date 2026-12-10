@@ -1,0 +1,820 @@
+--@ module = true
+-- internal/playing_goblins/trade.lua
+-- ==========================================
+-- PLAYING GOBLINS: PRISONER TRADING AND DYNAMIC PRICING
+-- ==========================================
+-- Started automatically by playing-goblins.lua whenever this mod is active
+-- in the loaded world (zero user setup):
+--   1. Dynamic creature pricing (on_world_loaded / apply_petvalues): raises
+--      caste.misc.petvalue for EQUIPS / CAN_LEARN creatures before Prepare
+--      Carefully so embark pet costs and Trade Depot cage prices reflect
+--      capability and size rather than vanilla's arbitrary petvalue=1.
+--   2. Native caravan prisoner trade (start / stop in Fortress Mode):
+--      populates BABYSNATCHER civs' entity.resources.animals.pet_races /
+--      pet_castes with sapient captive races while a BABYSNATCHER fort is
+--      loaded (and strips them on world load / map unload so Prepare
+--      Carefully never shows sapients). DF's own caravan spawner builds,
+--      cages, loads, and values the captives natively with zero scripted
+--      unit creation, and the Emissary trade-agreement screen lets players
+--      request specific captive races. Once bought or seized, the poll
+--      converts them from temporary tame trade stock into unbroken red
+--      caged prisoners ready for the dungeon and Enslave.
+--
+-- ==========================================
+-- MEASURED 53.17 MECHANICS (read from Dwarf Fortress.exe 53.17, 2026-12)
+-- ==========================================
+--
+-- 1. SYMMETRIC DIPLOMACY & CARAVAN SCHEDULING (NO ENGINE OVERRIDE NEEDED)
+--    * Embark Neighbors panel (0x14108f990): reads status array at
+--      param_1+0x248: 0 = "war", 1/2 = "hostile", 3 = "no trade", 4 = normal.
+--    * Embark Neighbors calculator (0x14108e5a0):
+--        - Active war (diplomacy.state.relation == 1 or 5) -> "war".
+--        - Compatibility check: historical_entity.flags[26] must match, and
+--          either same race or both have creature_raw_flags[89]
+--          (HAS_ANY_INTELLIGENT_SPEAKS).
+--        - Symmetric XOR on entity_raw_flags[7] (BABYSNATCHER, +0x3A0 byte+0
+--          mask 0x80) and entity_raw_flags[8] (ITEM_THIEF, +0x3A0 byte+1
+--          mask 0x01) unless relation is 3 or 4.
+--    * Fortress Mode seasonal tick (0x140e517f0, cur_season_tick == 0):
+--        - Walks neighbor civs (he.flags & 0x10 == 0, neighbor or player_civ).
+--        - Runs the exact same symmetric BABYSNATCHER / ITEM_THIEF XOR plus
+--          entity_raw_flags[2] (LAYER_LINKED).
+--        - Hostile civs route to 0x140e77690 (sieges/ambushes via
+--          0x140118470 -> 0x140111b00; BABYSNATCHER bit 7 only chooses the
+--          "vile force of darkness" banner).
+--        - Peaceful matching civs check entity_raw.active_season[cur_season]
+--          (+0x37A6) and route to 0x140e75100 to queue Caravan timed_events
+--          (global timed_events @ 0x1426BE068). GOBLIN_PLAYABLE and EVIL
+--          have all four active seasons; AACO's PLAINS_BARBAROUS has
+--          Summer/Winter.
+--
+-- 2. NATIVE CARAVAN CAGED-ANIMAL PIPELINE (ZERO SCRIPTED UNIT SPAWNING)
+--    * Caravan spawner (0x140e5ac00, plotinfo.caravans @ 0x1423B3738):
+--        - No BABYSNATCHER lockout. Checks climate-valid pack_animal_races
+--          or wagon_puller_races + wagon_races, spawns merchants/carriers,
+--          calls 0x140e6c350 to load goods, then sweeps new world.items.all
+--          entries to tally caravan.import_value and flag trade goods.
+--    * Pet pool filter (0x140e6c000 -> 0x14096e9f0):
+--        - Walks entity.resources.animals.pet_races (+0xB38) and
+--          pet_castes (+0xBE0).
+--        - Checks ONLY map temperature range (caste +0x468 / +0x46A) and,
+--          if creature_raw_flags[70] (SMALL_RACE) is set, rejects castes
+--          with IMMOLATE (28), GNAWER (45), or VERMIN_MICRO (103).
+--        - Never requires PET or PET_EXOTIC, so sapient (race, caste) pairs
+--          placed in pet_races / pet_castes are spawned natively by DF.
+--    * Goods loader -> caged animal (0x140e6c350 -> 0x140e70b50 case 0x18):
+--        - Cage item: flags.foreign = true, flags.trader = true,
+--          ENTITY_ITEMOWNER = caravan.entity, moved into carrier inventory.
+--        - Caged unit (non-histfig via 0x141392270; breaking.lua promotes
+--          via u:create_nemesis(0, 1, false) when enslaved):
+--            civ_id = caravan.entity, profession = STANDARD (0x66),
+--            flags1 |= forest | tame | incoming,
+--            flags2 |= locked_in_for_trading,
+--            training_level = Domesticated (7),
+--            RevertWildTimer (0x32) = 100800 (0x189C0),
+--            unit.id pushed into caravan.animals (+0x20D8).
+--
+-- 3. CAGED-UNIT TRADE VALUE FORMULA
+--    * Item/cage value (0x140c7dd10): sums cage item value, recurses on
+--      CONTAINS_ITEM (type 10), and adds 0x1413bd9f0(unit, caravan) for
+--      CONTAINS_UNIT (type 9).
+--    * Caged unit value (0x1413bd9f0):
+--        - Base = caste.misc.petvalue (+0x4AC).
+--        - Multiplies by 2 if unit.profession == 0x62 (TRAINED_HUNTER) or
+--          0x63 (TRAINED_WAR). [Phase 2 hook: broken slaves traded in cages
+--          double in value natively inside DF.]
+--        - Divides by caste.misc.petvalue_divisor (+0x500) if > 1.
+--        - Scales by caravan.sell_prices.price[Pets][idx] (price / 128 when
+--          > 128) where idx is the (race, caste) index in pet_races without
+--          a bounds check, so any existing sell_prices[Pets] vector must
+--          stay >= #pet_races (padded with 128 = 1.0x).
+--    * Embark pet cost (Prepare Carefully) reads ~half of caste.misc.petvalue
+--      (creature_playing_goblins_pets.txt). Running apply_petvalues() on
+--      SC_WORLD_LOADED keeps embark pet prices in sync with Trade Depot
+--      prices. Formula uses immutable traits only and never lowers a higher
+--      raw value, so reloads never drift.
+--
+-- 4. SELL-SIDE DEPOT HAUL & MIGRANT PET GUARDS (DF 53.17, 2026-12-09)
+--    * BringItemToDepot uncage (0x140dc3f80 @ 0x140dc4159 -> 0x141391030):
+--        - On pickup (job_type == 0x0f, job.flags.fetching), DF walks every
+--          CONTAINS_UNIT ref on the cage and calls 0x14138ee10(race, caste),
+--          which checks caste_raw_flags.PET (54) and PET_EXOTIC (55).
+--        - Any occupant failing that check is immediately uncaged via
+--          0x14137f3d0 (JailReleased) and placed at the hauler's tile.
+--        - sync_bring_to_depot_guard() flips PET_EXOTIC = true ONLY during
+--          the 1-3 ticks a hauler is within 2 tiles fetching a sapient cage,
+--          persists active flips in state.temp_pet_exotic (so saving on the
+--          pickup tick restores cleanly on reload), and clears them on the
+--          tick after pickup. Trade completion and map-edge departure keep
+--          the captive caged natively with zero further intervention.
+--    * Migrant wave pets (0x140e5eb00 @ 0x140e60581):
+--        - Migrants pull free uncaged pets from player_civ's pet_races /
+--          pet_castes. sync_migrant_pet_guard() strips captive entries from
+--          player_civ while a Migrants timed_event is within 5 season-ticks
+--          (leaving caravan sell_prices intact) and restores them once clear.
+--    * Directly built bought cages:
+--        - DF leaves cage.flags.foreign = true on bought cages and spawns
+--          caravan caged units at pos = (-30000,-30000,-30000). Both are
+--          harmless for breaking: 0x140a24f50 reads the cage's position via
+--          0x14137fd40 rather than unit.pos.
+--    * Reload guard (playing-goblins.lua):
+--        - Running the CLI command re-executes top-level module code;
+--          on_world_loaded() only calls strip_captive_pets() when no fort
+--          map is loaded so Prepare Carefully stays clean without wiping
+--          active fort pools.
+--
+-- 5. STRUCT OFFSETS (DF 53.17)
+--    * historical_entity: entity_raw=+0x8, flags=+0x9C, entity_links=+0xB8,
+--      pet_races=+0xB38, pet_castes=+0xBE0, relations=+0xFB0
+--    * entity_raw: flags=+0x3A0, active_season=+0x37A6,
+--      progress_trigger=+0x37AA, values=+0x37E4
+--    * caravan_state: trade_state=+0x8, entity=+0xC, flags=+0x20C0,
+--      import_value=+0x20C4, animals=+0x20D8, sell_prices=+0x20F0,
+--      buy_prices=+0x20F8, goods=+0x2100
+-- ==========================================
+
+local repeatUtil = require('repeat-util')
+local utils      = require('utils')
+
+local SITE_KEY        = 'playing_goblins_trade'
+local REPEAT_KEY      = 'playing_goblins_trade'
+local REPEAT_FAST_KEY = 'playing_goblins_trade_fast'
+local POLL_TICKS      = 10
+
+local CONFIG = {
+    -- Dynamic petvalue:
+    --   base  = (EQUIPS and CAN_LEARN) and 400 or 250; +100 if CAN_SPEAK
+    --   value = round_to_25(base + 1.5 * sqrt(adult_body_size))
+    -- Measured benchmarks (adult_body_size is raw BODY_SIZE / 10 in memory):
+    --   KOBOLD 475, ANT_MAN 575, DWARF/ELF/GOBLIN/HUMAN 625, TROLL 625,
+    --   OGRE 1550, BLIND_CAVE_OGRE 1650 (vs HORSE 200, COW 300, ELEPHANT 500,
+    --   JABBERER 1500).
+    price_both_eq_learn = 400,
+    price_one_eq_learn  = 250,
+    price_can_speak     = 100,
+    price_size_coeff    = 1.5,
+    price_round_step    = 25,
+
+    -- Humanoid-scale cap for caravan captive pools (excludes trolls/ogres).
+    max_captive_size    = 15000,
+}
+
+-- ==========================================
+-- STATE
+-- ==========================================
+local function default_state()
+    return {
+        -- [tostring(unit_id)] = { unit_id, cage_id, orig_civ_id, caravan_ent_id }
+        tracked_captives = {},
+        -- ["race:caste"] = { race, caste } while PET_EXOTIC is temporarily
+        -- flipped during a BringItemToDepot fetch (persisted across saves).
+        temp_pet_exotic  = {},
+        stats            = { seen = 0, bought = 0 },
+    }
+end
+
+state = state or default_state()
+running = running or false
+babysnatcher_fort = babysnatcher_fort or false
+last_priced_races = last_priced_races or 0
+last_populated_civs = last_populated_civs or 0
+migrant_paused_civ = migrant_paused_civ or false
+
+local function save()
+    if dfhack.isMapLoaded() and dfhack.world.isFortressMode() then
+        dfhack.persistent.saveSiteData(SITE_KEY, state)
+    end
+end
+
+local function load()
+    state = default_state()
+    utils.assign(state, dfhack.persistent.getSiteData(SITE_KEY, {}))
+    state.tracked_captives = state.tracked_captives or {}
+    state.temp_pet_exotic  = state.temp_pet_exotic or {}
+    state.stats            = state.stats or { seen = 0, bought = 0 }
+end
+
+local function has_caste_flag(caste, name)
+    local idx = df.caste_raw_flags[name]
+    if idx == nil or not caste then return false end
+    return caste.flags[idx] == true
+end
+
+local function has_entity_flag(er, name)
+    local idx = df.entity_raw_flags[name]
+    if idx == nil or not er then return false end
+    return er.flags[idx] == true
+end
+
+local function read_babysnatcher_fort()
+    local civ = df.historical_entity.find(df.global.plotinfo.civ_id)
+    return civ ~= nil and civ.entity_raw ~= nil
+        and has_entity_flag(civ.entity_raw, 'BABYSNATCHER')
+end
+
+-- True for sapient captive castes that do NOT belong in vanilla pet_races
+-- (real embark/caravan pets always carry PET or PET_EXOTIC in their raws).
+-- Stateless so strip_captive_pets() works cleanly across save/reload/retire.
+local function is_raw_pet_caste(caste, race_id, caste_idx)
+    if has_caste_flag(caste, 'PET') then return true end
+    if has_caste_flag(caste, 'PET_EXOTIC') then
+        if race_id ~= nil and caste_idx ~= nil
+            and state.temp_pet_exotic
+            and state.temp_pet_exotic[race_id .. ':' .. caste_idx] then
+            return false
+        end
+        return true
+    end
+    return false
+end
+
+local function is_captive_caste(caste, race_id, caste_idx)
+    if not caste then return false end
+    if is_raw_pet_caste(caste, race_id, caste_idx) then
+        return false
+    end
+    if not (has_caste_flag(caste, 'EQUIPS') and has_caste_flag(caste, 'CAN_LEARN')) then
+        return false
+    end
+    if has_caste_flag(caste, 'MEGABEAST') or has_caste_flag(caste, 'SEMIMEGABEAST')
+        or has_caste_flag(caste, 'FEATURE_BEAST') or has_caste_flag(caste, 'TITAN')
+        or has_caste_flag(caste, 'DEMON') or has_caste_flag(caste, 'UNIQUE_DEMON') then
+        return false
+    end
+    if has_caste_flag(caste, 'AQUATIC') and not has_caste_flag(caste, 'AMPHIBIOUS') then
+        return false
+    end
+    local adult_size = (#caste.body_size > 0) and (caste.body_size[#caste.body_size - 1] or 0) or 0
+    return adult_size > 0 and adult_size <= CONFIG.max_captive_size
+end
+
+local function is_captive_pair(race_id, caste_idx)
+    local cr = df.global.world.raws.creatures.all[race_id]
+    if not cr or caste_idx < 0 or caste_idx >= #cr.caste then return false end
+    return is_captive_caste(cr.caste[caste_idx], race_id, caste_idx)
+end
+
+-- ==========================================
+-- 1. DYNAMIC PETVALUE PRICING (SC_WORLD_LOADED + start)
+-- ==========================================
+local function compute_caste_petvalue(caste)
+    local eq = has_caste_flag(caste, 'EQUIPS')
+    local ln = has_caste_flag(caste, 'CAN_LEARN')
+    if not (eq or ln) then return nil end
+
+    local base = (eq and ln) and CONFIG.price_both_eq_learn or CONFIG.price_one_eq_learn
+    if has_caste_flag(caste, 'CAN_SPEAK') then
+        base = base + CONFIG.price_can_speak
+    end
+
+    local adult_size = 0
+    if #caste.body_size > 0 then
+        adult_size = caste.body_size[#caste.body_size - 1] or 0
+    end
+
+    local raw_val = base + CONFIG.price_size_coeff * math.sqrt(math.max(0, adult_size))
+    local step = CONFIG.price_round_step
+    return math.floor((raw_val + (step / 2)) / step) * step
+end
+
+function apply_petvalues()
+    if not dfhack.isWorldLoaded() then return 0, 0 end
+    local races, castes = 0, 0
+    for _, cr in ipairs(df.global.world.raws.creatures.all) do
+        local touched = false
+        for _, caste in ipairs(cr.caste) do
+            local target = compute_caste_petvalue(caste)
+            if target and target > caste.misc.petvalue then
+                caste.misc.petvalue = target
+                castes = castes + 1
+                touched = true
+            end
+        end
+        if touched then races = races + 1 end
+    end
+    if races > 0 then last_priced_races = races end
+    return races, castes
+end
+
+-- ==========================================
+-- 2. NATIVE CARAVAN CAPTIVE POOL (pet_races / pet_castes)
+-- ==========================================
+-- Keeps any active caravan's sell_prices.price[Pets] and priority[Pets]
+-- length-synced with entity.resources.animals.pet_races so 0x1413bd9f0
+-- never reads out of bounds when pricing a newly appended captive index.
+local function sync_caravan_sell_prices(ent_id, target_len)
+    if not dfhack.isMapLoaded() then return end
+    local pets_cat = df.entity_sell_category.Pets
+    if pets_cat == nil then return end
+    for _, car in ipairs(df.global.plotinfo.caravans) do
+        if car.entity == ent_id and car.sell_prices then
+            pcall(function()
+                local pv = car.sell_prices.price[pets_cat]
+                if pv then
+                    while #pv < target_len do pv:insert('#', 128) end
+                    while #pv > target_len do pv:erase(#pv - 1) end
+                end
+                local iv = car.sell_prices.items and car.sell_prices.items.priority[pets_cat]
+                if iv then
+                    while #iv < target_len do iv:insert('#', 0) end
+                    while #iv > target_len do iv:erase(#iv - 1) end
+                end
+            end)
+        end
+    end
+end
+
+local function strip_entity_captive_pets(ent, keep_sell_prices)
+    if not ent then return 0 end
+    local a = ent.resources and ent.resources.animals
+    if not a or #a.pet_races == 0 or #a.pet_races ~= #a.pet_castes then return 0 end
+    local removed = 0
+    for i = #a.pet_races - 1, 0, -1 do
+        if is_captive_pair(a.pet_races[i], a.pet_castes[i]) then
+            a.pet_races:erase(i)
+            a.pet_castes:erase(i)
+            removed = removed + 1
+        end
+    end
+    if removed > 0 and not keep_sell_prices then
+        sync_caravan_sell_prices(ent.id, #a.pet_races)
+    end
+    return removed
+end
+
+-- Removes all injected captive (race, caste) pairs from every civilization's
+-- pet_races / pet_castes. Runs on SC_WORLD_LOADED (before Prepare Carefully)
+-- and SC_MAP_UNLOADED (on retire/abandon/quit).
+function strip_captive_pets()
+    if not dfhack.isWorldLoaded() then return 0 end
+    local removed = 0
+    for _, ent in ipairs(df.global.world.entities.all) do
+        if ent.type == df.historical_entity_type.Civilization then
+            removed = removed + strip_entity_captive_pets(ent, false)
+        end
+    end
+    last_populated_civs = 0
+    migrant_paused_civ = false
+    return removed
+end
+
+-- Collects living civilization races grouped into:
+--   surface_non_bs : non-BABYSNATCHER, non-ITEM_THIEF surface civs (DWARF/ELF/HUMAN/etc.)
+--   surface_thief  : ITEM_THIEF surface civs (KOBOLD/etc.)
+--   surface_bs     : BABYSNATCHER civs (GOBLIN/barbarous humans/etc.)
+--   cavern         : LAYER_LINKED subterranean animal peoples
+local function collect_world_captive_races()
+    local surface_non_bs, seen_nbs = {}, {}
+    local surface_thief,  seen_th  = {}, {}
+    local surface_bs,     seen_bs  = {}, {}
+    local cavern,         seen_cav = {}, {}
+
+    local function has_any_valid_caste(race_id)
+        local cr = df.global.world.raws.creatures.all[race_id]
+        if not cr then return false end
+        for idx = 0, #cr.caste - 1 do
+            if is_captive_caste(cr.caste[idx], race_id, idx) then return true end
+        end
+        return false
+    end
+
+    for _, ent in ipairs(df.global.world.entities.all) do
+        if ent.type == df.historical_entity_type.Civilization
+            and ent.race >= 0 and ent.entity_raw
+            and has_any_valid_caste(ent.race) then
+            local r = ent.race
+            local er = ent.entity_raw
+            if has_entity_flag(er, 'LAYER_LINKED') then
+                if not seen_cav[r] then
+                    seen_cav[r] = true
+                    cavern[#cavern + 1] = r
+                end
+            elseif has_entity_flag(er, 'BABYSNATCHER') then
+                if not seen_bs[r] then
+                    seen_bs[r] = true
+                    surface_bs[#surface_bs + 1] = { race = r, ent_id = ent.id }
+                else
+                    -- Mark that multiple BABYSNATCHER civs of this race exist (rivals).
+                    for _, e in ipairs(surface_bs) do
+                        if e.race == r then e.has_rival = true; break end
+                    end
+                end
+            elseif has_entity_flag(er, 'ITEM_THIEF') then
+                if not seen_th[r] then
+                    seen_th[r] = true
+                    surface_thief[#surface_thief + 1] = r
+                end
+            else
+                if not seen_nbs[r] then
+                    seen_nbs[r] = true
+                    surface_non_bs[#surface_non_bs + 1] = r
+                end
+            end
+        end
+    end
+
+    table.sort(cavern)
+    return surface_non_bs, surface_thief, surface_bs, cavern
+end
+
+-- Appends eligible sapient captive races to every BABYSNATCHER civilization's
+-- pet_races / pet_castes for Fortress Mode caravan generation.
+-- Non-BABYSNATCHER surface races make up the bulk of the pool, with rival
+-- BABYSNATCHER races, thief races, and one deterministic cavern sapient race
+-- per civ mixed in (no duplicate rows in the Emissary trade-agreement list).
+local function populate_entity_captive_pets(ent, surface_non_bs, surface_thief, surface_bs, cavern)
+    if not ent or not ent.entity_raw or not has_entity_flag(ent.entity_raw, 'BABYSNATCHER') then
+        return false
+    end
+    local a = ent.resources and ent.resources.animals
+    if not a or #a.pet_races ~= #a.pet_castes then return false end
+
+    local existing = {}
+    for i = 0, #a.pet_races - 1 do
+        existing[a.pet_races[i] .. ':' .. a.pet_castes[i]] = true
+    end
+
+    local added_race = {}
+    local function add_race_castes(race_id)
+        if added_race[race_id] then return end
+        added_race[race_id] = true
+        local cr = df.global.world.raws.creatures.all[race_id]
+        if not cr then return end
+        for idx = 0, #cr.caste - 1 do
+            if is_captive_caste(cr.caste[idx], race_id, idx) then
+                local k = race_id .. ':' .. idx
+                if not existing[k] then
+                    a.pet_races:insert('#', race_id)
+                    a.pet_castes:insert('#', idx)
+                    existing[k] = true
+                end
+            end
+        end
+    end
+
+    for _, r in ipairs(surface_non_bs) do add_race_castes(r) end
+    for _, r in ipairs(surface_thief)  do add_race_castes(r) end
+    for _, entry in ipairs(surface_bs) do
+        if entry.has_rival or entry.ent_id ~= ent.id then
+            add_race_castes(entry.race)
+        end
+    end
+    if #cavern > 0 then
+        add_race_castes(cavern[(ent.id % #cavern) + 1])
+    end
+
+    sync_caravan_sell_prices(ent.id, #a.pet_races)
+    return true
+end
+
+local function populate_captive_pets()
+    if not dfhack.isWorldLoaded() or not dfhack.isMapLoaded() then return 0 end
+    local surface_non_bs, surface_thief, surface_bs, cavern = collect_world_captive_races()
+    local civ_count = 0
+
+    for _, ent in ipairs(df.global.world.entities.all) do
+        if ent.type == df.historical_entity_type.Civilization then
+            if populate_entity_captive_pets(ent, surface_non_bs, surface_thief, surface_bs, cavern) then
+                civ_count = civ_count + 1
+            end
+        end
+    end
+
+    last_populated_civs = civ_count
+    migrant_paused_civ = false
+    return civ_count
+end
+
+-- ==========================================
+-- 2B. PER-TICK GUARDS (SELL HAUL + MIGRANT PET GUARD)
+-- ==========================================
+local function restore_temp_pet_exotic()
+    state.temp_pet_exotic = state.temp_pet_exotic or {}
+    local pe_idx = df.caste_raw_flags.PET_EXOTIC
+    if pe_idx == nil or not dfhack.isWorldLoaded() then
+        state.temp_pet_exotic = {}
+        return false
+    end
+    local changed = false
+    for k, entry in pairs(state.temp_pet_exotic) do
+        local cr = df.global.world.raws.creatures.all[entry.race]
+        local caste = cr and cr.caste[entry.caste]
+        if caste then
+            caste.flags[pe_idx] = false
+        end
+        state.temp_pet_exotic[k] = nil
+        changed = true
+    end
+    return changed
+end
+
+-- BringItemToDepot (0x0f) calls 0x141391030 on pickup (job.flags.fetching),
+-- which uncages any unit failing 0x14138ee10 (PET / PET_EXOTIC). Flip
+-- PET_EXOTIC on only while a hauler is within 2 tiles fetching a sapient
+-- captive cage, then clear it immediately on the tick after pickup.
+local function sync_bring_to_depot_guard()
+    local pe_idx = df.caste_raw_flags.PET_EXOTIC
+    if pe_idx == nil then return end
+
+    local want = nil
+    local link = df.global.world.jobs.list.next
+    while link do
+        local job = link.item
+        if job and job.job_type == df.job_type.BringItemToDepot and job.flags.fetching then
+            local worker = dfhack.job.getWorker(job)
+            if worker then
+                for _, ji in ipairs(job.items) do
+                    local cage = ji.item
+                    if cage and cage:getType() == df.item_type.CAGE then
+                        local cx, cy, cz = dfhack.items.getPosition(cage)
+                        if cx and math.abs(worker.pos.x - cx) <= 2
+                            and math.abs(worker.pos.y - cy) <= 2
+                            and math.abs(worker.pos.z - cz) <= 1 then
+                            for _, ref in ipairs(cage.general_refs) do
+                                if ref:getType() == df.general_ref_type.CONTAINS_UNIT then
+                                    local u = df.unit.find(ref.unit_id)
+                                    if u and not dfhack.units.isDead(u)
+                                        and not dfhack.units.isCitizen(u, true) then
+                                        local cr = df.global.world.raws.creatures.all[u.race]
+                                        local caste = cr and cr.caste[u.caste]
+                                        if caste and has_caste_flag(caste, 'CAN_LEARN')
+                                            and not is_raw_pet_caste(caste, u.race, u.caste) then
+                                            want = want or {}
+                                            want[u.race .. ':' .. u.caste] = {
+                                                race  = u.race,
+                                                caste = u.caste,
+                                            }
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        link = link.next
+    end
+
+    local changed = false
+    for k, entry in pairs(state.temp_pet_exotic) do
+        if not want or not want[k] then
+            local cr = df.global.world.raws.creatures.all[entry.race]
+            local caste = cr and cr.caste[entry.caste]
+            if caste then caste.flags[pe_idx] = false end
+            state.temp_pet_exotic[k] = nil
+            changed = true
+        end
+    end
+
+    if want then
+        for k, entry in pairs(want) do
+            if not state.temp_pet_exotic[k] then
+                local cr = df.global.world.raws.creatures.all[entry.race]
+                local caste = cr and cr.caste[entry.caste]
+                if caste then
+                    caste.flags[pe_idx] = true
+                    state.temp_pet_exotic[k] = entry
+                    changed = true
+                end
+            end
+        end
+    end
+
+    if changed then save() end
+end
+
+-- Migrant waves (0x140e5eb00) pull free uncaged pets from player_civ's
+-- pet_races / pet_castes. Temporarily strip captives from player_civ while
+-- a Migrants timed_event is imminent, keeping sell_prices intact, and
+-- restore them deterministically once the event clears.
+local function sync_migrant_pet_guard()
+    local cur_s = df.global.cur_season
+    local cur_t = df.global.cur_season_tick
+    local imminent = false
+    for _, ev in ipairs(df.global.timed_events) do
+        if ev.type == df.timed_event_type.Migrants
+            and ev.season == cur_s
+            and ev.season_ticks <= cur_t + 5 then
+            imminent = true
+            break
+        end
+    end
+
+    if imminent and not migrant_paused_civ then
+        local civ = df.historical_entity.find(df.global.plotinfo.civ_id)
+        if civ then
+            strip_entity_captive_pets(civ, true)
+            migrant_paused_civ = true
+        end
+    elseif not imminent and migrant_paused_civ then
+        local civ = df.historical_entity.find(df.global.plotinfo.civ_id)
+        if civ then
+            local surface_non_bs, surface_thief, surface_bs, cavern = collect_world_captive_races()
+            populate_entity_captive_pets(civ, surface_non_bs, surface_thief, surface_bs, cavern)
+        end
+        migrant_paused_civ = false
+    end
+end
+
+local function fast_tick()
+    if not babysnatcher_fort or not dfhack.isMapLoaded() then return end
+    sync_bring_to_depot_guard()
+    sync_migrant_pet_guard()
+end
+
+-- ==========================================
+-- 3. POST-PURCHASE HANDOFF (CARAVAN CAPTIVE -> UNBROKEN FORT PRISONER)
+-- ==========================================
+local function is_babysnatcher_entity(ent_id)
+    local ent = df.historical_entity.find(ent_id)
+    if not ent or not ent.entity_raw then return false, nil end
+    return has_entity_flag(ent.entity_raw, 'BABYSNATCHER'), ent
+end
+
+local function caravan_present(ent_id)
+    for _, car in ipairs(df.global.plotinfo.caravans) do
+        if car.entity == ent_id then return true end
+    end
+    return false
+end
+
+local function pick_foreign_civ_for_race(race_id, exclude_ent_id)
+    local our_civ = df.global.plotinfo.civ_id
+    local neighbors, others = {}, {}
+    for _, ent in ipairs(df.global.world.entities.all) do
+        if ent.type == df.historical_entity_type.Civilization
+            and ent.race == race_id
+            and ent.id ~= our_civ and ent.id ~= exclude_ent_id
+            and ent.entity_raw and not has_entity_flag(ent.entity_raw, 'LAYER_LINKED') then
+            if ent.flags.neighbor then
+                neighbors[#neighbors + 1] = ent.id
+            else
+                others[#others + 1] = ent.id
+            end
+        end
+    end
+    local pool = (#neighbors > 0) and neighbors or others
+    if #pool == 0 then return -1 end
+    return pool[math.random(#pool)]
+end
+
+local function remove_misc_trait(unit, trait_id)
+    local traits = unit.status and unit.status.misc_traits
+    if not traits then return end
+    for i = #traits - 1, 0, -1 do
+        if traits[i].id == trait_id then
+            local mt = traits[i]
+            traits:erase(i)
+            pcall(function() mt:delete() end)
+        end
+    end
+end
+
+local function flush_rel_map(u)
+    if not u then return end
+    local esc = df.global.world.enemy_status_cache
+    local us  = u.enemy and u.enemy.enemy_status_slot
+    if not esc or us == nil or us < 0 then return end
+    local rm = esc.rel_map
+    local n  = math.min(#rm - 1, #esc.slot_used - 1)
+    for i = 0, n do
+        if esc.slot_used[i] or i == us then
+            rm[i][us].ur = -1
+            rm[us][i].ur = -1
+        end
+    end
+end
+
+local function convert_to_unbroken_prisoner(unit, entry)
+    local our_civ = df.global.plotinfo.civ_id
+    unit.flags1.tame                 = false
+    unit.flags1.forest               = false
+    unit.flags1.incoming             = false
+    unit.flags1.merchant             = false
+    unit.flags2.locked_in_for_trading = false
+    unit.training_level              = df.animal_training_level.WildUntamed
+    unit.civ_id                      = (entry.orig_civ_id and entry.orig_civ_id >= 0)
+        and entry.orig_civ_id or -1
+    if unit.civ_id ~= our_civ then
+        unit.flags1.marauder = true
+    end
+    remove_misc_trait(unit, df.misc_trait_type.RevertWildTimer)
+    flush_rel_map(unit)
+end
+
+local function poll()
+    if not babysnatcher_fort or not dfhack.isMapLoaded() then return end
+
+    local changed = false
+
+    -- 1. Register any DF-spawned sapient captives carried by BABYSNATCHER caravans.
+    for _, car in ipairs(df.global.plotinfo.caravans) do
+        if is_babysnatcher_entity(car.entity) then
+            for _, uid in ipairs(car.animals) do
+                local key = tostring(uid)
+                if not state.tracked_captives[key] then
+                    local u = df.unit.find(uid)
+                    if u and not dfhack.units.isDead(u) and u.flags1.caged
+                        and is_captive_pair(u.race, u.caste) then
+                        local cage = dfhack.units.getContainer(u)
+                        if cage and cage:getType() == df.item_type.CAGE then
+                            state.tracked_captives[key] = {
+                                unit_id        = u.id,
+                                cage_id        = cage.id,
+                                orig_civ_id    = pick_foreign_civ_for_race(u.race, car.entity),
+                                caravan_ent_id = car.entity,
+                            }
+                            state.stats.seen = (state.stats.seen or 0) + 1
+                            changed = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Detect purchase, seizure, or abandoned cages and flip to unbroken prisoners.
+    for key, entry in pairs(state.tracked_captives) do
+        local u    = df.unit.find(entry.unit_id)
+        local cage = df.item.find(entry.cage_id)
+
+        if not u or dfhack.units.isDead(u) or u.flags1.inactive or not u.flags1.caged then
+            state.tracked_captives[key] = nil
+            changed = true
+        elseif not cage or not cage.flags.trader or not u.flags2.locked_in_for_trading then
+            convert_to_unbroken_prisoner(u, entry)
+            state.tracked_captives[key] = nil
+            state.stats.bought = (state.stats.bought or 0) + 1
+            changed = true
+        elseif not cage.flags.in_inventory and not caravan_present(entry.caravan_ent_id) then
+            cage.flags.trader  = false
+            cage.flags.foreign = false
+            convert_to_unbroken_prisoner(u, entry)
+            state.tracked_captives[key] = nil
+            state.stats.bought = (state.stats.bought or 0) + 1
+            changed = true
+        end
+    end
+
+    if changed then save() end
+end
+
+-- ==========================================
+-- LIFECYCLE: CALLED BY playing-goblins.lua
+-- ==========================================
+-- Runs on SC_WORLD_LOADED (before embark / Prepare Carefully).
+function on_world_loaded()
+    restore_temp_pet_exotic()
+    apply_petvalues()
+    if not dfhack.isMapLoaded() then
+        strip_captive_pets()
+    end
+end
+
+function start()
+    if running then return end
+    load()
+    if restore_temp_pet_exotic() then save() end
+    apply_petvalues()
+    babysnatcher_fort = read_babysnatcher_fort()
+    if babysnatcher_fort then
+        populate_captive_pets()
+        repeatUtil.scheduleEvery(REPEAT_KEY, POLL_TICKS, 'ticks', function()
+            local ok, err = pcall(poll)
+            if not ok then
+                dfhack.printerr('playing_goblins trade: ' .. tostring(err))
+            end
+        end)
+        repeatUtil.scheduleEvery(REPEAT_FAST_KEY, 1, 'ticks', function()
+            local ok, err = pcall(fast_tick)
+            if not ok then
+                dfhack.printerr('playing_goblins trade fast: ' .. tostring(err))
+            end
+        end)
+    else
+        strip_captive_pets()
+    end
+    running = true
+end
+
+function stop()
+    repeatUtil.cancel(REPEAT_KEY)
+    repeatUtil.cancel(REPEAT_FAST_KEY)
+    restore_temp_pet_exotic()
+    strip_captive_pets()
+    running = false
+end
+
+function is_running()
+    return running
+end
+
+function status()
+    local tracked = 0
+    for _ in pairs(state.tracked_captives) do tracked = tracked + 1 end
+    return ('%s; repriced %d races; captive pools %d civs; tracked %d (seen %d, bought %d)'):format(
+        babysnatcher_fort and 'active' or 'pricing only (non-babysnatcher fort)',
+        last_priced_races, last_populated_civs, tracked,
+        state.stats.seen or 0, state.stats.bought or 0)
+end

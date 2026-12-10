@@ -49,6 +49,7 @@ local active = false
 local butchery = nil
 local diet = nil
 local slavery = nil
+local trade = nil
 
 local function mod_active_here()
     local ok, list = pcall(scriptmanager.get_active_mods)
@@ -57,6 +58,16 @@ local function mod_active_here()
         if m.id == MOD_ID then return true end
     end
     return false
+end
+
+local function apply_world_pricing()
+    local ok, err = pcall(function()
+        trade = reqscript('internal/playing_goblins/trade')
+        trade.on_world_loaded()
+    end)
+    if not ok then
+        dfhack.printerr('playing_goblins: could not apply petvalues: ' .. tostring(err))
+    end
 end
 
 -- ==========================================
@@ -68,9 +79,11 @@ local function start()
         butchery = reqscript('internal/playing_goblins/butchery')
         diet = reqscript('internal/playing_goblins/diet')
         slavery = reqscript('internal/playing_goblins/slavery')
+        trade = reqscript('internal/playing_goblins/trade')
         butchery.start()
         diet.start()
         slavery.start()
+        trade.start()
     end)
     if ok then
         active = true
@@ -78,7 +91,8 @@ local function start()
         if butchery then pcall(butchery.stop) end
         if diet then pcall(diet.stop) end
         if slavery then pcall(slavery.stop) end
-        butchery, diet, slavery = nil, nil, nil
+        if trade then pcall(trade.stop) end
+        butchery, diet, slavery, trade = nil, nil, nil, nil
         dfhack.printerr('playing_goblins: could not start: ' .. tostring(err))
     end
 end
@@ -89,11 +103,16 @@ local function stop()
     if butchery then pcall(butchery.stop) end
     if diet then pcall(diet.stop) end
     if slavery then pcall(slavery.stop) end
-    butchery, diet, slavery = nil, nil, nil
+    if trade then pcall(trade.stop) end
+    butchery, diet, slavery, trade = nil, nil, nil, nil
 end
 
 dfhack.onStateChange[HOOK] = function(sc)
-    if sc == SC_MAP_LOADED then
+    if sc == SC_WORLD_LOADED then
+        if not dfhack.isWorldLoaded() then return end
+        if not mod_active_here() then return end
+        apply_world_pricing()
+    elseif sc == SC_MAP_LOADED then
         if not dfhack.isMapLoaded() then return end
         if df.global.gamemode ~= df.game_mode.DWARF then return end
         if not mod_active_here() then return end
@@ -103,8 +122,11 @@ dfhack.onStateChange[HOOK] = function(sc)
     end
 end
 
--- Loaded while a fortress is already up (DFHack reloading its scripts):
--- act now instead of waiting for a map load that already happened.
+-- Loaded while a world or fortress is already up (DFHack reloading its scripts):
+-- act now instead of waiting for a load that already happened.
+if dfhack.isWorldLoaded() and not dfhack.isMapLoaded() and mod_active_here() then
+    apply_world_pricing()
+end
 if dfhack.isMapLoaded() and df.global.gamemode == df.game_mode.DWARF
         and mod_active_here() then
     start()
@@ -1191,3 +1213,4 @@ end
 print('playing_goblins butchery: ' .. butchery.status())
 print('playing_goblins diet: ' .. (diet.is_carnivore() and 'carnivore' or 'omnivore'))
 print('playing_goblins slavery: ' .. slavery.status())
+print('playing_goblins trade: ' .. trade.status())

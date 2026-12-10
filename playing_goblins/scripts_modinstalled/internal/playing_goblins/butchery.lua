@@ -249,7 +249,7 @@ end
 -- not, and slaughter needs the unit to stay put until fetched.
 function is_captive(u)
     if not u or dfhack.units.isDead(u) then return false end
-    if not u.flags1.caged then return false end
+    if not u.flags1.caged or u.flags2.locked_in_for_trading then return false end
     return dfhack.units.casteFlagSet(u.race, u.caste, df.caste_raw_flags.CAN_LEARN)
 end
 

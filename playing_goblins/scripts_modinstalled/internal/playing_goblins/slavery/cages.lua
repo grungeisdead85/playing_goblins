@@ -385,9 +385,9 @@ end
 
 function enslave_block_reason(u)
     if not slavery.can_enslave(u) then return 'cannot_enslave' end
-    if not has_slave_master() then return 'no_slave_master' end
     if not has_dungeon_zone() then return 'no_dungeon' end
     if u.flags1.caged and not in_dungeon_cage(u) then return 'not_in_dungeon' end
+    if not has_slave_master() then return 'no_slave_master' end
     if not (u.flags1.tame and is_trained_level(u.training_level))
         and u.profession ~= df.profession.BABY
         and not has_animal_training_zone() then
@@ -461,9 +461,15 @@ end
 -- puts the chain back in its zones; if the prisoner is caged, it also
 -- frees the chain's `assigned` and points the prisoner's punishment at the
 -- cage, so justice does not fetch it back.
+-- A captive in a loose cage item (stockpile, cage trap, or caravan purchase)
+-- cannot post a ReleaseLargeCreature job, so move_to_dungeon() simply
+-- assigns it to a detached empty dungeon cage ({ loose = cage_item_id }).
+-- enslave_block_reason() checks no_dungeon / not_in_dungeon before
+-- no_slave_master so captives can be moved into dungeon cages before a
+-- Slave Master is appointed.
 -- state.moves: [tostring(unit id)] = { from = old cage id, zone = zone id },
--- or { chain = chain id, zones = { dungeon zone ids } } for a move off a
--- chain
+-- { chain = chain id, zones = { dungeon zone ids } } off a chain, or
+-- { loose = cage item id } out of a loose cage.
 
 local function first_dungeon_zone()
     for _, b in ipairs(df.global.world.buildings.all) do
@@ -544,7 +550,8 @@ local function return_zone(cage_id, zone_id)
 end
 
 -- Nil when u can be moved into the dungeon; otherwise a reason code. A
--- chained prisoner goes to a dungeon cage wherever its chain is.
+-- chained prisoner or a prisoner in a loose cage (stockpile/bought/trap)
+-- goes straight to an empty built dungeon cage via DF's CageLargeCreature.
 function move_block_reason(u)
     if u and u.flags1.chained then
         if slavery.state.moves[tostring(u.id)] then return 'moving' end
@@ -556,8 +563,7 @@ function move_block_reason(u)
     if not u or not u.flags1.caged then return 'not_caged' end
     if slavery.state.moves[tostring(u.id)] then return 'moving' end
     local old = holder_cage_of(u)
-    if not old then return 'loose_cage' end
-    if is_in_dungeon(old) then return 'in_dungeon' end
+    if old and is_in_dungeon(old) then return 'in_dungeon' end
     if not has_dungeon_zone() then return 'no_dungeon' end
     if not find_free_cage(u) then return 'no_cage' end
     return nil
@@ -568,9 +574,6 @@ function move_to_dungeon(u)
     local name = u and slavery.unit_name(u) or 'Prisoner'
     if reason == 'moving' then
         slavery.announce(name .. ' is already on the way to the dungeon.', COLOR_YELLOW)
-        return false
-    elseif reason == 'loose_cage' then
-        slavery.announce('Build the cage holding ' .. name .. ' to move it.', COLOR_LIGHTRED)
         return false
     elseif reason == 'no_dungeon' then
         slavery.announce('Designate a dungeon zone to move prisoners into.', COLOR_LIGHTRED)
@@ -596,6 +599,16 @@ function move_to_dungeon(u)
     end
     local old = holder_cage_of(u)
     local new = find_free_cage(u)
+    if not old then
+        -- Loose cage item (stockpile, caravan purchase, cage trap): cannot
+        -- post a Release job, so just assign to the detached dungeon cage.
+        local item = dfhack.units.getContainer(u)
+        slavery.state.moves[tostring(u.id)] = { loose = item and item.id or -1 }
+        assign_to_cage(new, u.id)
+        slavery.announce('Moving ' .. name .. ' to the dungeon.', COLOR_YELLOW)
+        slavery.save()
+        return true
+    end
     local zone = first_dungeon_zone()
     -- The zone goes on before the unit comes off the old cage's list, so DF
     -- never sees an unlisted unit in a cage outside the dungeon.
@@ -664,24 +677,33 @@ function sweep_moves()
         end
     end
     for key, mv in pairs(slavery.state.moves) do
-        local u = df.unit.find(tonumber(key))
-        local holder = (u and u.flags1.caged) and holder_cage_of(u) or nil
-        local arrived = not u or dfhack.units.isDead(u)
-            or (holder ~= nil and holder.id ~= mv.from)
-        local stalled = holder ~= nil and holder.id == mv.from
-            and not assigned_cage_of(u.id)
-        -- Let out on the way (Release, a struggle): nothing left to move.
-        local loose = u ~= nil and not u.flags1.caged and not assigned_cage_of(u.id)
-        if not mv.chain and (arrived or stalled or loose) then
-            if stalled then
-                -- Back on its own cage's list before the zone goes, or DF
-                -- posts a Release for it.
-                local old = df.building.find(mv.from)
-                if old then old.assigned_units:insert('#', u.id) end
+        if mv.loose then
+            local u = df.unit.find(tonumber(key))
+            local holder = (u and u.flags1.caged) and holder_cage_of(u) or nil
+            if not u or dfhack.units.isDead(u) or holder ~= nil or not assigned_cage_of(u.id) then
+                slavery.state.moves[key] = nil
+                changed = true
             end
-            return_zone(mv.from, mv.zone)
-            slavery.state.moves[key] = nil
-            changed = true
+        elseif not mv.chain then
+            local u = df.unit.find(tonumber(key))
+            local holder = (u and u.flags1.caged) and holder_cage_of(u) or nil
+            local arrived = not u or dfhack.units.isDead(u)
+                or (holder ~= nil and holder.id ~= mv.from)
+            local stalled = holder ~= nil and holder.id == mv.from
+                and not assigned_cage_of(u.id)
+            -- Let out on the way (Release, a struggle): nothing left to move.
+            local loose = u ~= nil and not u.flags1.caged and not assigned_cage_of(u.id)
+            if arrived or stalled or loose then
+                if stalled then
+                    -- Back on its own cage's list before the zone goes, or DF
+                    -- posts a Release for it.
+                    local old = df.building.find(mv.from)
+                    if old then old.assigned_units:insert('#', u.id) end
+                end
+                return_zone(mv.from, mv.zone)
+                slavery.state.moves[key] = nil
+                changed = true
+            end
         end
     end
     return changed

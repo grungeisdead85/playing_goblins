@@ -37,6 +37,18 @@
 --   lists until enemy.caste_flags.PET = true is set. With a Slave Master
 --   appointed, we mirror PET_EXOTIC -> PET = true on fort-caged/tamed
 --   non-sapients (and reapply on load since caste_flags is unsaved).
+--   TameAnimal food requirement (read from Dwarf Fortress.exe 53.17,
+--   2026-12-09: 0x140a24f50 -> 0x14138f9a0): before posting TameAnimal
+--   (0x99) for a caged untamed captive, DF looks up a reachable food item
+--   matching the CAPTIVE'S diet (ANY_EDIBLE_RAW / prepared meals at
+--   0x142407b88 for omnivores, carnivore/bonecarn vectors at 0x142407ba0 /
+--   0x142407bb8 for carnivores). If none exists, DF skips the job and puts
+--   the trainer on a 1000-tick AnimalTrainCheck (0x33) cooldown — so a
+--   carnivore goblin fort with only raw meat must cook a meal or gather
+--   edible plants/cheese before trainers will break omnivorous captives.
+--   0x140a24f50 reads the cage's tile via 0x14137fd40 (never unit.pos), so
+--   caravan-bought cages built straight into the dungeon break cleanly even
+--   while unit.pos is (-30000,-30000,-30000) and cage.flags.foreign is true.
 --
 -- THE RAW TRAINABLE FLAGS (read from Dwarf Fortress.exe 53.17):
 --   DF's Creatures screen draws its War / Hunting icons only when the
