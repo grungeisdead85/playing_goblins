@@ -789,3 +789,196 @@ function reapply_slaves()
     end
     if changed then slavery.save() end
 end
+
+-- ==========================================
+-- SLAVE TRADE HANDOFFS (CALLED BY trade.lua)
+-- ==========================================
+local function set_revert_timer(u, val)
+    if not u or not u.status or not u.status.misc_traits then return end
+    local rwt = df.misc_trait_type.RevertWildTimer
+    for _, mt in ipairs(u.status.misc_traits) do
+        if mt.id == rwt then
+            mt.value = val
+            return
+        end
+    end
+    pcall(function()
+        u.status.misc_traits:insert('#', { new = true, id = rwt, value = val })
+    end)
+end
+
+-- Registers a pre-broken / combat-trained slave bought or seized from a
+-- BABYSNATCHER caravan. Keeps the slave inside their cage until released,
+-- preserves TRAINED_WAR / TRAINED_HUNTER profession, and writes clean
+-- homeland MEMBER + prior-slaver FORMER_SLAVE + our-civ SLAVE history.
+function adopt_bought_slave(u, entry)
+    if not u or dfhack.units.isDead(u) then return false end
+    local our_civ = df.global.plotinfo.civ_id
+    local key = tostring(u.id)
+    local orig_civ = (entry and entry.orig_civ_id and entry.orig_civ_id >= 0)
+        and entry.orig_civ_id or -1
+    local seller_civ = (entry and entry.caravan_ent_id and entry.caravan_ent_id >= 0)
+        and entry.caravan_ent_id or -1
+
+    -- Promote while holding homeland civ_id so the histfig gets MEMBER of
+    -- their homeland rather than the selling caravan's civ.
+    if u.hist_figure_id < 0 and orig_civ >= 0 then
+        u.civ_id = orig_civ
+    end
+    local hf = links.promote_to_histfig(u)
+
+    local is_baby = (u.profession == df.profession.BABY)
+    local is_child = (u.profession == df.profession.CHILD)
+    local is_juvenile = is_baby or is_child
+
+    local keep_prof = df.profession.STANDARD
+    if is_baby then
+        keep_prof = df.profession.BABY
+    elseif is_child then
+        keep_prof = df.profession.CHILD
+    elseif u.profession == df.profession.TRAINED_WAR
+        or u.profession == df.profession.TRAINED_HUNTER then
+        keep_prof = u.profession
+    end
+
+    cages.clear_hostile_and_visitor_flags(u)
+    u.flags1.incoming = false
+    u.flags2.locked_in_for_trading = false
+    u.flags2.slaughter = false
+
+    u.civ_id = our_civ
+    u.population_id = -1
+    u.flags1.tame = true
+    u.profession = keep_prof
+    u.profession2 = keep_prof
+    if is_baby then
+        u.training_level = df.animal_training_level.Domesticated
+        cages.clear_revert_timer(u)
+    else
+        u.training_level = df.animal_training_level.SemiWild
+        set_revert_timer(u, 100800)
+    end
+
+    u.custom_profession = ''
+    apply_slave_runtime_flags(u)
+    if is_juvenile then
+        for i = 0, #u.status.labors - 1 do
+            u.status.labors[i] = false
+        end
+    else
+        if not cages.has_labors(u) then
+            dfhack.units.setAutomaticProfessions(u)
+        end
+        u.status.labors[df.unit_labor.ANIMALTRAIN] = false
+    end
+
+    if not is_baby then
+        cages.ensure_training_assignment(u.id)
+    else
+        cages.remove_training_assignment(u.id)
+    end
+
+    if hf then
+        links.leave_fort_government(hf)
+        if seller_civ >= 0 and seller_civ ~= our_civ and seller_civ ~= orig_civ then
+            links.add_former_slave_link(hf, seller_civ)
+        end
+        if not is_juvenile then
+            links.add_slave_link(hf, our_civ)
+        end
+    end
+
+    local kept_caged_baby = is_baby and u.flags1.caged
+    slavery.state.breaking[key] = nil
+    slavery.state.snatch_marks[key] = nil
+    slavery.state.freed_ids[key] = nil
+    feelings.clear_slave_runtime_mood(u.id)
+    slavery.state.slaves[key] = {
+        hf = hf and hf.id or -1,
+        orig_civ = orig_civ,
+        orig_pop = -1,
+        orig_prof = '',
+        orig_prof_enum = df.profession.STANDARD,
+        born_slave = is_baby and true or nil,
+        was_juvenile = is_juvenile and true or nil,
+        caged_baby = kept_caged_baby and true or nil,
+        gelded = feelings.is_gelded(u),
+        trained_prof = keep_prof,
+        last_revert_timer = (not is_baby) and cages.get_revert_timer(u) or nil,
+        name = dfhack.df2utf(slavery.unit_name(u)),
+    }
+    slavery.state.stats.enslaved = (slavery.state.stats.enslaved or 0) + 1
+    cages.flush_rel_map(u)
+    slavery.save()
+
+    slavery.announce(('Acquired %s %s (caged).'):format(
+        u.custom_profession ~= '' and u.custom_profession or 'Slave',
+        slavery.unit_name(u)), COLOR_YELLOW)
+    return true
+end
+
+-- Drops any in-progress breaking assignment once a captive is traded to a
+-- caravan (without flipping marauder on the merchant's stock).
+function on_captive_sold_pending(u)
+    if not u then return false end
+    local key = tostring(u.id)
+    local changed = false
+    if slavery.state.breaking[key] then
+        cages.remove_training_assignment(u.id)
+        slavery.state.breaking[key] = nil
+        changed = true
+    end
+    if slavery.state.snatch_marks[key] then
+        cages.unassign_from_cages(u.id)
+        slavery.state.snatch_marks[key] = nil
+        changed = true
+    end
+    if changed then slavery.save() end
+    return changed
+end
+
+-- Restores a fort slave if bought or seized back before the caravan leaves.
+function on_slave_reclaimed_from_trader(u)
+    if not u or dfhack.units.isDead(u) then return false end
+    local key = tostring(u.id)
+    local rec = slavery.state.slaves[key]
+    if not rec then return false end
+    local our_civ = df.global.plotinfo.civ_id
+    cages.clear_hostile_and_visitor_flags(u)
+    u.flags1.incoming = false
+    u.flags2.locked_in_for_trading = false
+    u.civ_id = our_civ
+    u.population_id = -1
+    u.flags1.tame = true
+    if not cages.is_trained_level(u.training_level) then
+        u.training_level = df.animal_training_level.SemiWild
+    end
+    apply_slave_runtime_flags(u)
+    if u.training_level < df.animal_training_level.Domesticated then
+        cages.ensure_training_assignment(u.id)
+    end
+    cages.flush_rel_map(u)
+    return true
+end
+
+-- Cleanly removes a sold slave from fort tracking once the caravan leaves
+-- the map (history links/events are finalized by trade.lua).
+function on_slave_sold_departed(u)
+    if not u then return false end
+    local uid = u.id
+    local key = tostring(uid)
+    if not slavery.state.slaves[key] then return false end
+    training.leave_training(u)
+    cages.remove_training_assignment(uid)
+    cages.unassign_from_cages(uid)
+    feelings.clear_slave_runtime_mood(uid)
+    slavery.state.deployed_labors[key] = nil
+    slavery.state.suppressed_haul[key] = nil
+    slavery.state.boosted_haul[key] = nil
+    slavery.state.training[key] = nil
+    slavery.state.training_labors[key] = nil
+    slavery.state.slave_uniforms[key] = nil
+    slavery.state.slaves[key] = nil
+    slavery.save()
+    return true
+end

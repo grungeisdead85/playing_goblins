@@ -180,6 +180,40 @@ function end_slave_link(hf, civ_id)
     end
 end
 
+-- Records a prior enslaver (e.g. a slaver caravan civ we bought a pre-broken
+-- slave from) without duplicating an existing SLAVE or FORMER_SLAVE link.
+function add_former_slave_link(hf, civ_id)
+    if not hf or not FormerSlaveLink or not civ_id or civ_id < 0 then return end
+    if (SlaveLink and has_link(hf, SlaveLink, civ_id))
+        or has_link(hf, FormerSlaveLink, civ_id) then
+        return
+    end
+    local link = FormerSlaveLink:new()
+    link.entity_id = civ_id
+    link.link_strength = 100
+    hf.entity_links:insert('#', link)
+end
+
+-- Logs a clean Settled (state = 1) CHANGE_HF_STATE history event when a sold
+-- slave or captive departs with a caravan for one of the buying civ's sites.
+function record_sold_departure(hf, dest_site_id)
+    if not hf or not dest_site_id or dest_site_id < 0 then return false end
+    local ok = pcall(function()
+        local ev = df.history_event_change_hf_statest:new()
+        ev.year = df.global.cur_year
+        ev.seconds = df.global.cur_year_tick
+        ev.hfid = hf.id
+        ev.state = 1 -- Settled
+        ev.site = dest_site_id
+        pcall(function() ev.subregion = -1 end)
+        pcall(function() ev.feature_layer = -1 end)
+        ev.id = df.global.hist_event_next_id
+        df.global.world.history.events:insert('#', ev)
+        df.global.hist_event_next_id = df.global.hist_event_next_id + 1
+    end)
+    return ok
+end
+
 -- Takes our SLAVE entity link off a juvenile slave's figure, with a history
 -- event (header above). Only reapply_slaves() needs it, for juvenile slaves made
 -- by versions that linked them at birth. Returns true if a link was removed.

@@ -94,7 +94,7 @@
 --      prices. Formula uses immutable traits only and never lowers a higher
 --      raw value, so reloads never drift.
 --
--- 4. SELL-SIDE DEPOT HAUL & MIGRANT PET GUARDS (DF 53.17, 2026-12-09)
+-- 4. SELL-SIDE DEPOT HAUL, MIGRANT & DEPARTURE GUARDS (DF 53.17, 2026-12-09)
 --    * BringItemToDepot uncage (0x140dc3f80 @ 0x140dc4159 -> 0x141391030):
 --        - On pickup (job_type == 0x0f, job.flags.fetching), DF walks every
 --          CONTAINS_UNIT ref on the cage and calls 0x14138ee10(race, caste),
@@ -105,13 +105,33 @@
 --          the 1-3 ticks a hauler is within 2 tiles fetching a sapient cage,
 --          persists active flips in state.temp_pet_exotic (so saving on the
 --          pickup tick restores cleanly on reload), and clears them on the
---          tick after pickup. Trade completion and map-edge departure keep
---          the captive caged natively with zero further intervention.
+--          tick after pickup.
 --    * Migrant wave pets (0x140e5eb00 @ 0x140e60581):
 --        - Migrants pull free uncaged pets from player_civ's pet_races /
 --          pet_castes. sync_migrant_pet_guard() strips captive entries from
 --          player_civ while a Migrants timed_event is within 5 season-ticks
 --          (leaving caravan sell_prices intact) and restores them once clear.
+--    * Caravan departure with sold sapients (0x140aa20b0 @ 0x140aa2f52):
+--        - When a leaving carrier belongs to a BABYSNATCHER civ, DF takes
+--          its kidnapper branch instead of its trade-export branch: logs a
+--          bogus abduction event, announces "A kidnapper has made off with",
+--          strips SLAVE (4) / PRISONER (6) entity links, hits fort family
+--          members with LoveSeparated (6), and skips caravan export wealth.
+--        - sync_departure_guard() temporarily clears BABYSNATCHER on the
+--          carrier's entity_raw while within 3 tiles of a map edge carrying
+--          a sold_captives cage (never across season rollover, persisted in
+--          state.temp_clear_bs). DF then runs its clean trade-export branch
+--          (crediting 1x / 2x value, setting cleanup_1 alive off-map), and
+--          finalize_sold_captive() writes clean SLAVE / FORMER_SLAVE entity
+--          links and a Settled CHANGE_HF_STATE event at a buyer-civ site
+--          without touching family links (Ancestry-safe).
+--    * Pre-broken / combat-trained caravan stock (Phase 2):
+--        - In goblin forts, arriving BABYSNATCHER caravan captives roll a
+--          chance to be SemiWild pre-broken slaves (1x) or TRAINED_WAR /
+--          TRAINED_HUNTER slaves (native 2x via 0x1413bd9f0). When bought or
+--          seized, they stay caged and are registered via
+--          slavery.adopt_bought_slave() with clean homeland/seller/fort
+--          history links.
 --    * Directly built bought cages:
 --        - DF leaves cage.flags.foreign = true on bought cages and spawns
 --          caravan caged units at pos = (-30000,-30000,-30000). Both are
@@ -157,6 +177,12 @@ local CONFIG = {
 
     -- Humanoid-scale cap for caravan captive pools (excludes trolls/ogres).
     max_captive_size    = 15000,
+
+    -- Arriving BABYSNATCHER caravan captive stock mix in goblin forts
+    -- (remainder stay raw unbroken captives):
+    stock_chance_war    = 0.10, -- TRAINED_WAR (SemiWild, native 2x price)
+    stock_chance_hunter = 0.05, -- TRAINED_HUNTER (SemiWild, native 2x price)
+    stock_chance_slave  = 0.20, -- pre-broken STANDARD slave (SemiWild, 1x price)
 }
 
 -- ==========================================
@@ -164,12 +190,24 @@ local CONFIG = {
 -- ==========================================
 local function default_state()
     return {
-        -- [tostring(unit_id)] = { unit_id, cage_id, orig_civ_id, caravan_ent_id }
+        -- [tostring(unit_id)] = {
+        --   unit_id, cage_id, orig_civ_id, caravan_ent_id, stock_kind
+        -- }
         tracked_captives = {},
+        -- [tostring(unit_id)] = {
+        --   unit_id, cage_id, buyer_civ_id, was_slave, orig_civ_id
+        -- }
+        sold_captives    = {},
+        -- [tostring(unit_id)] = true so bought/re-sold caravan units are
+        -- never re-registered as incoming stock by the same caravan.
+        seen_incoming    = {},
         -- ["race:caste"] = { race, caste } while PET_EXOTIC is temporarily
         -- flipped during a BringItemToDepot fetch (persisted across saves).
         temp_pet_exotic  = {},
-        stats            = { seen = 0, bought = 0 },
+        -- [code] = true while BABYSNATCHER is temporarily cleared on a
+        -- leaving caravan's entity_raw near the map edge (persisted).
+        temp_clear_bs    = {},
+        stats            = { seen = 0, bought = 0, sold = 0 },
     }
 end
 
@@ -190,8 +228,11 @@ local function load()
     state = default_state()
     utils.assign(state, dfhack.persistent.getSiteData(SITE_KEY, {}))
     state.tracked_captives = state.tracked_captives or {}
+    state.sold_captives    = state.sold_captives or {}
+    state.seen_incoming    = state.seen_incoming or {}
     state.temp_pet_exotic  = state.temp_pet_exotic or {}
-    state.stats            = state.stats or { seen = 0, bought = 0 }
+    state.temp_clear_bs    = state.temp_clear_bs or {}
+    state.stats            = state.stats or { seen = 0, bought = 0, sold = 0 }
 end
 
 local function has_caste_flag(caste, name)
@@ -204,6 +245,12 @@ local function has_entity_flag(er, name)
     local idx = df.entity_raw_flags[name]
     if idx == nil or not er then return false end
     return er.flags[idx] == true
+end
+
+local function is_babysnatcher_raw(er)
+    if not er then return false end
+    if state.temp_clear_bs and state.temp_clear_bs[er.code] then return true end
+    return has_entity_flag(er, 'BABYSNATCHER')
 end
 
 local function read_babysnatcher_fort()
@@ -389,7 +436,7 @@ local function collect_world_captive_races()
                     seen_cav[r] = true
                     cavern[#cavern + 1] = r
                 end
-            elseif has_entity_flag(er, 'BABYSNATCHER') then
+            elseif is_babysnatcher_raw(er) then
                 if not seen_bs[r] then
                     seen_bs[r] = true
                     surface_bs[#surface_bs + 1] = { race = r, ent_id = ent.id }
@@ -423,7 +470,7 @@ end
 -- BABYSNATCHER races, thief races, and one deterministic cavern sapient race
 -- per civ mixed in (no duplicate rows in the Emissary trade-agreement list).
 local function populate_entity_captive_pets(ent, surface_non_bs, surface_thief, surface_bs, cavern)
-    if not ent or not ent.entity_raw or not has_entity_flag(ent.entity_raw, 'BABYSNATCHER') then
+    if not ent or not ent.entity_raw or not is_babysnatcher_raw(ent.entity_raw) then
         return false
     end
     local a = ent.resources and ent.resources.animals
@@ -486,7 +533,7 @@ local function populate_captive_pets()
 end
 
 -- ==========================================
--- 2B. PER-TICK GUARDS (SELL HAUL + MIGRANT PET GUARD)
+-- 2B. PER-TICK GUARDS (SELL HAUL, MIGRANT PETS & CARAVAN DEPARTURE)
 -- ==========================================
 local function restore_temp_pet_exotic()
     state.temp_pet_exotic = state.temp_pet_exotic or {}
@@ -508,10 +555,36 @@ local function restore_temp_pet_exotic()
     return changed
 end
 
+local function find_entity_raw_by_code(code)
+    if not code then return nil end
+    for _, er in ipairs(df.global.world.raws.entities.all) do
+        if er.code == code then return er end
+    end
+    return nil
+end
+
+local function restore_temp_clear_bs()
+    state.temp_clear_bs = state.temp_clear_bs or {}
+    local bs_idx = df.entity_raw_flags.BABYSNATCHER
+    if bs_idx == nil or not dfhack.isWorldLoaded() then
+        state.temp_clear_bs = {}
+        return false
+    end
+    local changed = false
+    for code in pairs(state.temp_clear_bs) do
+        local er = find_entity_raw_by_code(code)
+        if er then er.flags[bs_idx] = true end
+        state.temp_clear_bs[code] = nil
+        changed = true
+    end
+    return changed
+end
+
 -- BringItemToDepot (0x0f) calls 0x141391030 on pickup (job.flags.fetching),
 -- which uncages any unit failing 0x14138ee10 (PET / PET_EXOTIC). Flip
 -- PET_EXOTIC on only while a hauler is within 2 tiles fetching a sapient
--- captive cage, then clear it immediately on the tick after pickup.
+-- captive/slave cage, persist in state.temp_pet_exotic, and clear on the
+-- tick after pickup.
 local function sync_bring_to_depot_guard()
     local pe_idx = df.caste_raw_flags.PET_EXOTIC
     if pe_idx == nil then return end
@@ -534,7 +607,7 @@ local function sync_bring_to_depot_guard()
                                 if ref:getType() == df.general_ref_type.CONTAINS_UNIT then
                                     local u = df.unit.find(ref.unit_id)
                                     if u and not dfhack.units.isDead(u)
-                                        and not dfhack.units.isCitizen(u, true) then
+                                        and not u.flags1.merchant and not u.flags1.diplomat then
                                         local cr = df.global.world.raws.creatures.all[u.race]
                                         local caste = cr and cr.caste[u.caste]
                                         if caste and has_caste_flag(caste, 'CAN_LEARN')
@@ -584,6 +657,79 @@ local function sync_bring_to_depot_guard()
     if changed then save() end
 end
 
+-- Caravan departure (0x140aa20b0) routes BABYSNATCHER carriers holding ANY
+-- occupied cage (sold slaves/captives or unsold caravan animals) into DF's
+-- kidnapper branch (HIST_FIGURE_ABDUCTED, "A kidnapper has made off with",
+-- SLAVE/PRISONER/MEMBER strip, LoveSeparated trauma on fort family, no
+-- export wealth). Temporarily clear BABYSNATCHER on a departing carrier's
+-- entity_raw while within 6 tiles of a map edge holding an occupied trader
+-- cage (never across season rollover, never for real invaders/snatchers).
+local function sync_departure_guard()
+    local bs_idx = df.entity_raw_flags.BABYSNATCHER
+    if bs_idx == nil then return end
+
+    local want = nil
+    local cur_t = df.global.cur_season_tick
+    if #df.global.plotinfo.caravans > 0 and cur_t > 0 and cur_t < 100795 then
+        local leaving_civs = {}
+        for _, car in ipairs(df.global.plotinfo.caravans) do
+            if car.trade_state >= 3 then leaving_civs[car.entity] = true end
+        end
+        local mx, my = dfhack.maps.getTileSize()
+        if mx and my and mx > 0 and my > 0 then
+            for _, cage in ipairs(df.global.world.items.other.CAGE) do
+                if cage.flags.trader and cage.flags.in_inventory then
+                    local has_unit = false
+                    for _, ref in ipairs(cage.general_refs) do
+                        if df.general_ref_contains_unitst:is_instance(ref) then
+                            has_unit = true
+                            break
+                        end
+                    end
+                    if has_unit then
+                        local holder = dfhack.items.getHolderUnit(cage)
+                        if holder and not dfhack.units.isDead(holder) and holder.civ_id >= 0
+                            and not holder.flags1.incoming
+                            and (holder.flags1.forest or leaving_civs[holder.civ_id]) then
+                            local hx, hy = holder.pos.x, holder.pos.y
+                            if hx >= 0 and (hx <= 6 or hx >= mx - 7 or hy <= 6 or hy >= my - 7) then
+                                local ent = df.historical_entity.find(holder.civ_id)
+                                local er = ent and ent.entity_raw
+                                if er and (er.flags[bs_idx] or state.temp_clear_bs[er.code]) then
+                                    want = want or {}
+                                    want[er.code] = er
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local changed = false
+    for code in pairs(state.temp_clear_bs) do
+        if not want or not want[code] then
+            local er = find_entity_raw_by_code(code)
+            if er then er.flags[bs_idx] = true end
+            state.temp_clear_bs[code] = nil
+            changed = true
+        end
+    end
+
+    if want then
+        for code, er in pairs(want) do
+            if not state.temp_clear_bs[code] then
+                er.flags[bs_idx] = false
+                state.temp_clear_bs[code] = true
+                changed = true
+            end
+        end
+    end
+
+    if changed then save() end
+end
+
 -- Migrant waves (0x140e5eb00) pull free uncaged pets from player_civ's
 -- pet_races / pet_castes. Temporarily strip captives from player_civ while
 -- a Migrants timed_event is imminent, keeping sell_prices intact, and
@@ -620,6 +766,7 @@ end
 local function fast_tick()
     if not babysnatcher_fort or not dfhack.isMapLoaded() then return end
     sync_bring_to_depot_guard()
+    sync_departure_guard()
     sync_migrant_pet_guard()
 end
 
@@ -629,7 +776,105 @@ end
 local function is_babysnatcher_entity(ent_id)
     local ent = df.historical_entity.find(ent_id)
     if not ent or not ent.entity_raw then return false, nil end
-    return has_entity_flag(ent.entity_raw, 'BABYSNATCHER'), ent
+    local er = ent.entity_raw
+    if state.temp_clear_bs and state.temp_clear_bs[er.code] then
+        return true, ent
+    end
+    return has_entity_flag(er, 'BABYSNATCHER'), ent
+end
+
+local function get_slavery_mod()
+    local ok, sl = pcall(reqscript, 'internal/playing_goblins/slavery')
+    return (ok and sl) or nil
+end
+
+local function get_links_mod()
+    local ok, lk = pcall(reqscript, 'internal/playing_goblins/slavery/links')
+    return (ok and lk) or nil
+end
+
+-- Picks one of ent_id's world sites (other than this fortress) to record
+-- where a sold slave or captive was taken.
+local function pick_buyer_site_id(ent_id)
+    local ent = df.historical_entity.find(ent_id)
+    if not ent or not ent.site_links then return -1 end
+    local cur_site = df.global.plotinfo.site_id
+    for _, sl in ipairs(ent.site_links) do
+        if sl.target >= 0 and sl.target ~= cur_site then
+            return sl.target
+        end
+    end
+    return -1
+end
+
+-- Rolls whether an arriving BABYSNATCHER caravan captive is raw unbroken
+-- stock or a pre-broken / combat-trained SemiWild slave (goblin forts only).
+local function roll_caravan_stock_kind(u)
+    local sl = get_slavery_mod()
+    if not (sl and sl.is_goblin_fort and sl.is_goblin_fort()) then
+        return 'captive'
+    end
+    if u.profession == df.profession.BABY or u.profession == df.profession.CHILD then
+        return 'captive'
+    end
+    local r = math.random()
+    if r < CONFIG.stock_chance_war then
+        u.profession = df.profession.TRAINED_WAR
+        u.profession2 = df.profession.TRAINED_WAR
+        u.training_level = df.animal_training_level.SemiWild
+        u.custom_profession = 'War Slave'
+        return 'war'
+    elseif r < CONFIG.stock_chance_war + CONFIG.stock_chance_hunter then
+        u.profession = df.profession.TRAINED_HUNTER
+        u.profession2 = df.profession.TRAINED_HUNTER
+        u.training_level = df.animal_training_level.SemiWild
+        u.custom_profession = 'Hunting Slave'
+        return 'hunter'
+    elseif r < CONFIG.stock_chance_war + CONFIG.stock_chance_hunter + CONFIG.stock_chance_slave then
+        u.training_level = df.animal_training_level.SemiWild
+        u.custom_profession = 'Slave'
+        return 'slave'
+    end
+    return 'captive'
+end
+
+local function find_cage_buyer_entity(cage)
+    if not cage then return -1 end
+    for _, ref in ipairs(cage.general_refs) do
+        if df.general_ref_entity_itemownerst:is_instance(ref) and ref.entity_id >= 0 then
+            return ref.entity_id
+        end
+    end
+    local holder = dfhack.items.getHolderUnit(cage)
+    if holder and holder.civ_id >= 0 then return holder.civ_id end
+    return -1
+end
+
+-- Writes clean Legends / Ancestry history when a sold slave or captive exits
+-- the map with a caravan (family links untouched; no bogus abduction).
+local function finalize_sold_captive(u, entry)
+    local our_civ = df.global.plotinfo.civ_id
+    local buyer_civ = entry.buyer_civ_id or -1
+    local sl = get_slavery_mod()
+    local lk = get_links_mod()
+
+    if entry.was_slave and sl and sl.on_slave_sold_departed then
+        sl.on_slave_sold_departed(u)
+    end
+
+    local hf = (u and u.hist_figure_id >= 0) and df.historical_figure.find(u.hist_figure_id) or nil
+    if hf and lk then
+        if entry.was_slave and buyer_civ ~= our_civ then
+            lk.end_slave_link(hf, our_civ)
+        end
+        if buyer_civ >= 0 and is_babysnatcher_entity(buyer_civ) then
+            lk.add_slave_link(hf, buyer_civ)
+        end
+        local dest_site = pick_buyer_site_id(buyer_civ)
+        if dest_site >= 0 then
+            lk.record_sold_departure(hf, dest_site)
+        end
+    end
 end
 
 local function caravan_present(ent_id)
@@ -688,13 +933,13 @@ end
 
 local function convert_to_unbroken_prisoner(unit, entry)
     local our_civ = df.global.plotinfo.civ_id
-    unit.flags1.tame                 = false
-    unit.flags1.forest               = false
-    unit.flags1.incoming             = false
-    unit.flags1.merchant             = false
+    unit.flags1.tame                  = false
+    unit.flags1.forest                = false
+    unit.flags1.incoming              = false
+    unit.flags1.merchant              = false
     unit.flags2.locked_in_for_trading = false
-    unit.training_level              = df.animal_training_level.WildUntamed
-    unit.civ_id                      = (entry.orig_civ_id and entry.orig_civ_id >= 0)
+    unit.training_level               = df.animal_training_level.WildUntamed
+    unit.civ_id                       = (entry.orig_civ_id and entry.orig_civ_id >= 0)
         and entry.orig_civ_id or -1
     if unit.civ_id ~= our_civ then
         unit.flags1.marauder = true
@@ -703,28 +948,63 @@ local function convert_to_unbroken_prisoner(unit, entry)
     flush_rel_map(unit)
 end
 
+local function handle_bought_captive(u, cage, entry)
+    if cage then
+        cage.flags.trader  = false
+        cage.flags.foreign = false
+        if u and (u.pos.x < 0 or u.pos.y < 0 or u.pos.z < 0) then
+            local cx, cy, cz = dfhack.items.getPosition(cage)
+            if cx then
+                u.pos.x, u.pos.y, u.pos.z = cx, cy, cz
+                if u.idle_area then
+                    u.idle_area.x, u.idle_area.y, u.idle_area.z = cx, cy, cz
+                end
+            end
+        end
+    end
+    local sl = get_slavery_mod()
+    if entry.stock_kind and entry.stock_kind ~= 'captive'
+        and sl and sl.adopt_bought_slave and sl.is_goblin_fort and sl.is_goblin_fort() then
+        sl.adopt_bought_slave(u, entry)
+    else
+        convert_to_unbroken_prisoner(u, entry)
+    end
+end
+
 local function poll()
     if not babysnatcher_fort or not dfhack.isMapLoaded() then return end
 
     local changed = false
+    local sl = get_slavery_mod()
+    local lk = get_links_mod()
+    local active_units = {}
+    for _, au in ipairs(df.global.world.units.active) do
+        active_units[au.id] = true
+    end
 
     -- 1. Register any DF-spawned sapient captives carried by BABYSNATCHER caravans.
     for _, car in ipairs(df.global.plotinfo.caravans) do
         if is_babysnatcher_entity(car.entity) then
             for _, uid in ipairs(car.animals) do
                 local key = tostring(uid)
-                if not state.tracked_captives[key] then
+                if not state.tracked_captives[key]
+                    and not state.sold_captives[key]
+                    and not state.seen_incoming[key] then
                     local u = df.unit.find(uid)
                     if u and not dfhack.units.isDead(u) and u.flags1.caged
+                        and u.flags2.locked_in_for_trading
                         and is_captive_pair(u.race, u.caste) then
                         local cage = dfhack.units.getContainer(u)
-                        if cage and cage:getType() == df.item_type.CAGE then
+                        if cage and cage:getType() == df.item_type.CAGE and cage.flags.trader then
+                            local kind = roll_caravan_stock_kind(u)
                             state.tracked_captives[key] = {
                                 unit_id        = u.id,
                                 cage_id        = cage.id,
                                 orig_civ_id    = pick_foreign_civ_for_race(u.race, car.entity),
                                 caravan_ent_id = car.entity,
+                                stock_kind     = kind,
                             }
+                            state.seen_incoming[key] = true
                             state.stats.seen = (state.stats.seen or 0) + 1
                             changed = true
                         end
@@ -734,25 +1014,111 @@ local function poll()
         end
     end
 
-    -- 2. Detect purchase, seizure, or abandoned cages and flip to unbroken prisoners.
+    -- 2. Detect purchase, seizure, or abandoned cages on incoming caravan stock.
     for key, entry in pairs(state.tracked_captives) do
         local u    = df.unit.find(entry.unit_id)
         local cage = df.item.find(entry.cage_id)
 
-        if not u or dfhack.units.isDead(u) or u.flags1.inactive or not u.flags1.caged then
+        if not u or not active_units[u.id] or dfhack.units.isDead(u) or u.flags1.inactive
+            or u.flags2.cleanup_1 or u.flags2.cleanup_2 or not u.flags1.caged then
             state.tracked_captives[key] = nil
             changed = true
         elseif not cage or not cage.flags.trader or not u.flags2.locked_in_for_trading then
-            convert_to_unbroken_prisoner(u, entry)
+            handle_bought_captive(u, cage, entry)
             state.tracked_captives[key] = nil
             state.stats.bought = (state.stats.bought or 0) + 1
             changed = true
         elseif not cage.flags.in_inventory and not caravan_present(entry.caravan_ent_id) then
-            cage.flags.trader  = false
-            cage.flags.foreign = false
-            convert_to_unbroken_prisoner(u, entry)
+            handle_bought_captive(u, cage, entry)
             state.tracked_captives[key] = nil
             state.stats.bought = (state.stats.bought or 0) + 1
+            changed = true
+        end
+    end
+
+    -- 3. Detect fort prisoners or slaves sold to a caravan (cage flipped to trader).
+    for _, cage in ipairs(df.global.world.items.other.CAGE) do
+        if cage.flags.trader then
+            local buyer_civ = find_cage_buyer_entity(cage)
+            for _, ref in ipairs(cage.general_refs) do
+                if df.general_ref_contains_unitst:is_instance(ref) then
+                    local uid = ref.unit_id
+                    local key = tostring(uid)
+                    if not state.tracked_captives[key] and not state.sold_captives[key] then
+                        local u = df.unit.find(uid)
+                        if u and active_units[u.id] and not dfhack.units.isDead(u) and not u.flags1.inactive
+                            and not u.flags1.incoming
+                            and not u.flags2.cleanup_1 and not u.flags2.cleanup_2
+                            and u.flags1.caged then
+                            local cr = df.global.world.raws.creatures.all[u.race]
+                            local caste = cr and cr.caste[u.caste]
+                            -- Exclude PET/PET_EXOTIC creatures (Trolls, Blind Cave Ogres);
+                            -- incoming sapients are already in tracked_captives from step 1.
+                            if caste and has_caste_flag(caste, 'CAN_LEARN')
+                                and not is_raw_pet_caste(caste, u.race, u.caste) then
+                                local was_slave = (sl ~= nil and sl.is_slave and sl.is_slave(u)) and true or false
+                                if sl and sl.on_captive_sold_pending then
+                                    sl.on_captive_sold_pending(u)
+                                end
+                                -- Promote while active on-map so Legends / Ancestry
+                                -- keeps a clean histfig once the caravan leaves.
+                                if lk and lk.promote_to_histfig then
+                                    lk.promote_to_histfig(u)
+                                end
+                                u.flags2.locked_in_for_trading = true
+                                state.sold_captives[key] = {
+                                    unit_id      = u.id,
+                                    cage_id      = cage.id,
+                                    buyer_civ_id = buyer_civ,
+                                    was_slave    = was_slave,
+                                    orig_civ_id  = u.civ_id,
+                                }
+                                changed = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. Track sold captives/slaves until map-edge departure (or buyback/seizure).
+    for key, entry in pairs(state.sold_captives) do
+        local u    = df.unit.find(entry.unit_id)
+        local cage = df.item.find(entry.cage_id)
+
+        if not u or dfhack.units.isDead(u) then
+            state.sold_captives[key] = nil
+            changed = true
+        elseif not active_units[u.id] or u.flags1.inactive
+            or u.flags2.cleanup_1 or u.flags2.cleanup_2 then
+            finalize_sold_captive(u, entry)
+            state.sold_captives[key] = nil
+            state.stats.sold = (state.stats.sold or 0) + 1
+            changed = true
+        elseif not cage or not cage.flags.trader or not u.flags2.locked_in_for_trading
+            or (not cage.flags.in_inventory and entry.buyer_civ_id >= 0
+                and not caravan_present(entry.buyer_civ_id)) then
+            -- Reclaimed (bought or seized back) before departure: zero bogus history.
+            if cage then
+                cage.flags.trader  = false
+                cage.flags.foreign = false
+            end
+            if entry.was_slave and sl and sl.on_slave_reclaimed_from_trader then
+                sl.on_slave_reclaimed_from_trader(u)
+            else
+                convert_to_unbroken_prisoner(u, entry)
+            end
+            state.sold_captives[key] = nil
+            changed = true
+        end
+    end
+
+    -- 5. Prune seen_incoming once the unit has left or died.
+    for key in pairs(state.seen_incoming) do
+        local u = df.unit.find(tonumber(key))
+        if not u or dfhack.units.isDead(u) or u.flags1.inactive then
+            state.seen_incoming[key] = nil
             changed = true
         end
     end
@@ -766,6 +1132,7 @@ end
 -- Runs on SC_WORLD_LOADED (before embark / Prepare Carefully).
 function on_world_loaded()
     restore_temp_pet_exotic()
+    restore_temp_clear_bs()
     apply_petvalues()
     if not dfhack.isMapLoaded() then
         strip_captive_pets()
@@ -775,7 +1142,9 @@ end
 function start()
     if running then return end
     load()
-    if restore_temp_pet_exotic() then save() end
+    local restored = restore_temp_pet_exotic()
+    if restore_temp_clear_bs() then restored = true end
+    if restored then save() end
     apply_petvalues()
     babysnatcher_fort = read_babysnatcher_fort()
     if babysnatcher_fort then
@@ -802,6 +1171,7 @@ function stop()
     repeatUtil.cancel(REPEAT_KEY)
     repeatUtil.cancel(REPEAT_FAST_KEY)
     restore_temp_pet_exotic()
+    restore_temp_clear_bs()
     strip_captive_pets()
     running = false
 end
@@ -811,10 +1181,11 @@ function is_running()
 end
 
 function status()
-    local tracked = 0
+    local tracked, sold_p = 0, 0
     for _ in pairs(state.tracked_captives) do tracked = tracked + 1 end
-    return ('%s; repriced %d races; captive pools %d civs; tracked %d (seen %d, bought %d)'):format(
+    for _ in pairs(state.sold_captives) do sold_p = sold_p + 1 end
+    return ('%s; repriced %d races; captive pools %d civs; tracked %d, selling %d (seen %d, bought %d, sold %d)'):format(
         babysnatcher_fort and 'active' or 'pricing only (non-babysnatcher fort)',
-        last_priced_races, last_populated_civs, tracked,
-        state.stats.seen or 0, state.stats.bought or 0)
+        last_priced_races, last_populated_civs, tracked, sold_p,
+        state.stats.seen or 0, state.stats.bought or 0, state.stats.sold or 0)
 end

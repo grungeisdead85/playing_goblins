@@ -287,10 +287,26 @@ end
 -- carries the patient. Units without the timer (Domesticated) are skipped.
 local REVERT_FLOOR_IN_BED = 3600
 
+-- True while u is inside a caravan's trading inventory (sold to a trader
+-- or not yet bought). Used by slavery.lua to skip revolt checks while a
+-- sold slave is still on-map awaiting departure or buyback/seizure.
+function is_held_by_trader(u)
+    if not u then return false end
+    if u.flags2.locked_in_for_trading then return true end
+    if u.flags1.caged then
+        local c = dfhack.units.getContainer(u)
+        if c and c.flags.trader then return true end
+    end
+    return false
+end
+
+-- DF's animal trainer loop (0x140a24f50) skips both laid-up units and caged
+-- tame units, so hold at least 3 days on RevertWildTimer in either state.
 function hold_revert_timer_in_bed(u, rec)
     if not u.status or not u.status.misc_traits then return end
     local j = u.job.current_job
-    local laid_up = slavery.is_unconscious(u)
+    local laid_up = u.flags1.caged
+        or slavery.is_unconscious(u)
         or (u.health ~= nil and u.health.flags.should_not_move)
         or u.flags1.on_ground
         or (j ~= nil and j.job_type == df.job_type.Rest)
@@ -739,7 +755,18 @@ function release_from_cage(u)
     end
     u.flags1.caged = false
     if not x then x, y, z = dfhack.units.getPosition(u) end
-    if x then dfhack.units.teleport(u, xyz2pos(x, y, z)) end
+    if x then
+        -- Caravan-bought caged units spawn at (-30000,-30000,-30000);
+        -- dfhack.units.teleport() bails on an invalid source tile, leaving
+        -- the uncaged unit off-map until DF kills it with death_type.QUIT.
+        if u.pos.x < 0 or u.pos.y < 0 or u.pos.z < 0 then
+            u.pos.x, u.pos.y, u.pos.z = x, y, z
+            if u.idle_area then
+                u.idle_area.x, u.idle_area.y, u.idle_area.z = x, y, z
+            end
+        end
+        dfhack.units.teleport(u, xyz2pos(x, y, z))
+    end
 end
 
 -- Takes u off any chain the way DF's own unchain does (CHAINS, above): the

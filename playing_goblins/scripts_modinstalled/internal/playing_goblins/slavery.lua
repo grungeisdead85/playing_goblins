@@ -505,13 +505,26 @@ function get_breaking_progress(u)
     return brec.rounds_done or 0, brec.rounds_needed or 1
 end
 
+-- True only when u is actually on the active map list. DF's trade-export
+-- departure erases sold units from world.units.active while leaving
+-- flags1.inactive == false, so UI action checks must verify membership.
+local function is_on_active_map(u)
+    if not u or u.flags2.cleanup_1 or u.flags2.cleanup_2 then return false end
+    local uid = u.id
+    for _, au in ipairs(df.global.world.units.active) do
+        if au.id == uid then return true end
+    end
+    return false
+end
+
 -- Living caged sapient (own goblins and outsiders alike). Not a chained
 -- one (tested 2026-12-04): nobody comes to break in a chained prisoner,
 -- there is no way to move one from a chain to a cage, and DF lets a chained
 -- unit walk off past the chain's reach to do jobs. Chains stay out until
 -- they work both ways.
 function can_enslave(u)
-    if not goblin_fort or not is_living_sapient(u) or is_slave(u) or is_breaking(u) then
+    if not goblin_fort or not is_living_sapient(u) or not is_on_active_map(u)
+        or is_slave(u) or is_breaking(u) then
         return false
     end
     return u.flags1.caged == true and not u.flags2.locked_in_for_trading
@@ -521,14 +534,14 @@ end
 -- the chain into a dungeon cage, where Enslave, slaughter and Release work
 -- (cages.lua CHAINS and MOVING A PRISONER).
 function can_move_off_chain(u)
-    return goblin_fort and is_living_sapient(u) and not is_slave(u)
-        and u.flags1.chained == true
+    return goblin_fort and is_living_sapient(u) and is_on_active_map(u)
+        and not is_slave(u) and u.flags1.chained == true
 end
 
 -- Any living uncaged, unchained creature (including own slaves; excluding
 -- fort-owned tame non-sapients, which already have native cage controls).
 function can_snatch(u)
-    if not goblin_fort or not is_living_creature(u) then
+    if not goblin_fort or not is_living_creature(u) or not is_on_active_map(u) then
         return false
     end
     if u.flags1.caged or u.flags1.chained then
@@ -585,6 +598,10 @@ function cancel_breaking(u) return breaking.cancel_breaking(u) end
 function free(u) return breaking.free(u) end
 function release(u) return breaking.release(u) end
 function cancel_release(u) return breaking.cancel_release(u) end
+function adopt_bought_slave(u, entry) return breaking.adopt_bought_slave(u, entry) end
+function on_captive_sold_pending(u) return breaking.on_captive_sold_pending(u) end
+function on_slave_reclaimed_from_trader(u) return breaking.on_slave_reclaimed_from_trader(u) end
+function on_slave_sold_departed(u) return breaking.on_slave_sold_departed(u) end
 function set_snatch(u, on) return snatching.set_snatch(u, on) end
 function enslave_block_reason(u) return cages.enslave_block_reason(u) end
 function move_to_dungeon(u) return cages.move_to_dungeon(u) end
@@ -614,6 +631,10 @@ local function poll()
 
     local now = now_ticks()
     local claimed_gear = nil
+    local active_units = {}
+    for _, au in ipairs(df.global.world.units.active) do
+        active_units[au.id] = true
+    end
 
     -- 1. Prune dead slaves, catch wild reversions, sync titles, feelings, and combat gear.
     for key, rec in pairs(state.slaves) do
@@ -629,8 +650,11 @@ local function poll()
             state.training_labors[key] = nil
             state.slaves[key] = nil
             changed = true
-        elseif dfhack.units.isActive(u) then
-            if not u.flags1.tame or u.civ_id ~= our_civ
+        elseif active_units[uid] and dfhack.units.isActive(u) then
+            if cages.is_held_by_trader(u) then
+                -- Sold to a caravan and still on-map: trade.lua handles
+                -- buyback/seizure or clean history handoff on departure.
+            elseif not u.flags1.tame or u.civ_id ~= our_civ
                 or not cages.is_trained_level(u.training_level) then
                 breaking.on_slave_reverted(u, rec, key)
                 changed = true
