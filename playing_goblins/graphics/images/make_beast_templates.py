@@ -26,6 +26,8 @@ TROLL_EXTRA_CELLS = [
     ["R LEGGING",   "L LEGGING",    "PANTS / LOIN", "ROBE / SKIRT"],
     ["R GLOVE",     "L GLOVE",      "R SHOE / LOW", "L SHOE / LOW"],
     ["BACKPACK",    "QUIVER",       "CLOTH R ARM",  "CLOTH L ARM"],
+    # front straps: drawn over the chest, while BACKPACK and QUIVER draw behind the body
+    ["PACK STRAPS", "QUIVER STRAP", "CLOAK FRONT",  "(unused)"],
 ]
 
 OGRE_CELLS = [
@@ -43,11 +45,14 @@ OGRE_EXTRA_CELLS = [
     ["L MAIL TORSO", "L CLOTH TORSO", "L ROBE/SKIRT", "L PANTS/LOIN"],
     ["L LEGGINGS",   "L CAP",         "L HOOD",       "L MASK"],
     ["L CLOAK BACK", "L BACKPACK",    "L QUIVER",     "L SHOES/LOW"],
-    ["L R-GLOVE",    "L L-GLOVE",     "(unused)",     "(unused)"],
+    ["L R-GLOVE",    "L L-GLOVE",     "L PACK STRAPS", "L QUIVER STRAP"],
     ["R MAIL TORSO", "R CLOTH TORSO", "R ROBE/SKIRT", "R PANTS/LOIN"],
     ["R LEGGINGS",   "R CAP",         "R HOOD",       "R MASK"],
     ["R CLOAK BACK", "R BACKPACK",    "R QUIVER",     "R SHOES/LOW"],
-    ["R R-GLOVE",    "R L-GLOVE",     "(unused)",     "(unused)"],
+    ["R R-GLOVE",    "R L-GLOVE",     "R PACK STRAPS", "R QUIVER STRAP"],
+    # cloak fronts, added after the two halves: row 8 large body, row 9 regular-size body
+    ["L CLOAK FRONT", "(unused)",     "(unused)",     "(unused)"],
+    ["R CLOAK FRONT", "(unused)",     "(unused)",     "(unused)"],
 ]
 
 OGRE_WIELD_CELLS = [
@@ -101,8 +106,9 @@ def make_guide(labels, row_sils, out_path):
 def snap_neutral(png_path, snap_all=False):
     img = Image.open(png_path).convert("RGBA")
     w, h = img.size
-    # Extra sheet (320 tall) and --snap-all snap every cell so leather & cloth adapt too.
-    if snap_all or h in (320, 512):
+    # Extra sheets (any *_extra.png) and --snap-all snap every cell so leather & cloth adapt too.
+    # Matched by file name: the ogre extra sheets and ogre_wieldables are both 640 tall.
+    if snap_all or "extra" in os.path.basename(png_path):
         skip_cells = set()
     else:
         skip_cells = {(1, 0), (3, 0), (1, 2), (3, 2)} if h == 256 else {(1, 0), (3, 0)}
@@ -138,23 +144,23 @@ if __name__ == "__main__":
     ogre_l, ogre_r = build_ogre_sils(os.path.join(base, "ogres", "ogres.png"))
 
     make_guide(TROLL_CELLS, [troll_sil]*3, os.path.join(out_dir, "troll_armor_GUIDE.png"))
-    make_guide(TROLL_EXTRA_CELLS, [troll_sil]*5, os.path.join(out_dir, "troll_armor_extra_GUIDE.png"))
+    make_guide(TROLL_EXTRA_CELLS, [troll_sil]*6, os.path.join(out_dir, "troll_armor_extra_GUIDE.png"))
     make_guide(OGRE_CELLS, [ogre_l, ogre_l, ogre_r, ogre_r], os.path.join(out_dir, "ogre_armor_GUIDE.png"))
-    make_guide(OGRE_EXTRA_CELLS, [ogre_l]*4 + [ogre_r]*4, os.path.join(out_dir, "ogre_armor_extra_GUIDE.png"))
+    make_guide(OGRE_EXTRA_CELLS, [ogre_l]*4 + [ogre_r]*4 + [ogre_l, ogre_r], os.path.join(out_dir, "ogre_armor_extra_GUIDE.png"))
 
     # Ogre (not Blind Cave): same page layouts, its own silhouettes
     ogre2_l, ogre2_r = build_ogre_sils(os.path.join(base, "ogres", "ogres.png"), base_y=10)
     make_guide(OGRE_CELLS, [ogre2_l, ogre2_l, ogre2_r, ogre2_r], os.path.join(out_dir, "ogre_regular_armor_GUIDE.png"))
-    make_guide(OGRE_EXTRA_CELLS, [ogre2_l]*4 + [ogre2_r]*4, os.path.join(out_dir, "ogre_regular_armor_extra_GUIDE.png"))
+    make_guide(OGRE_EXTRA_CELLS, [ogre2_l]*4 + [ogre2_r]*4 + [ogre2_l, ogre2_r], os.path.join(out_dir, "ogre_regular_armor_extra_GUIDE.png"))
     make_guide(OGRE_WIELD_CELLS, [ogre_l]*8, os.path.join(out_dir, "ogre_wieldables_GUIDE.png"))
 
     for name, sz in [
         ("troll_armor.png", (384, 192)),
-        ("troll_armor_extra.png", (384, 320)),
+        ("troll_armor_extra.png", (384, 384)),
         ("ogre_armor.png", (384, 256)),
-        ("ogre_armor_extra.png", (384, 512)),
+        ("ogre_armor_extra.png", (384, 640)),
         ("ogre_regular_armor.png", (384, 256)),
-        ("ogre_regular_armor_extra.png", (384, 512)),
+        ("ogre_regular_armor_extra.png", (384, 640)),
         ("ogre_wieldables.png", (384, 512)),
     ]:
         p = os.path.join(out_dir, name)
