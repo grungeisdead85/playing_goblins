@@ -127,7 +127,7 @@ local function collect_claimed_uniform_items()
     return claimed
 end
 
-local function item_free_for_slave(it, upos, claimed, tried, now)
+local function item_free_for_slave(it, upos, claimed, tried, now, prefer_high_qual)
     if claimed[it.id] or (tried and (tried[it.id] or 0) > now) then return nil end
     local f = it.flags
     if f.in_inventory or f.forbid or f.in_job or f.trader or f.hostile
@@ -147,8 +147,9 @@ local function item_free_for_slave(it, upos, claimed, tried, now)
     local dist = (ix - upos.x)^2 + (iy - upos.y)^2 + ((iz - upos.z) * 3)^2
     local ok_q, q = pcall(function() return it:getQuality() end)
     local qual = (ok_q and type(q) == 'number') and q or 0
-    -- Prefer lower-quality mundane gear first so slaves leave masterworks for goblins.
-    return qual * 1000000 + dist
+    -- Slaves prefer mundane gear first; work beasts (Trolls/Ogres) take higher quality.
+    local q_term = prefer_high_qual and ((10 - qual) * 1000000) or (qual * 1000000)
+    return q_term + dist
 end
 
 local function is_ranged_weapon_item(it)
@@ -166,13 +167,21 @@ local function is_ranged_weapon_item(it)
         or up:find('SLING', 1, true) ~= nil
 end
 
+local function is_two_handed_for(it, u_size)
+    local st = it and it.subtype
+    if not st then return false end
+    local ok_th, th = pcall(function() return st.two_handed end)
+    return ok_th and type(th) == 'number' and th > u_size
+end
+
 local function find_slave_weapon(u, upos, claimed, tried, now)
     local u_size = u.body.size_info.size_cur
     if u_size <= 0 then u_size = 6000 end
+    local is_beast = slavery.is_work_beast(u)
     local mining_sk = df.job_skill.MINING
     local best, best_score
     for _, it in ipairs(df.global.world.items.other.WEAPON) do
-        local score = item_free_for_slave(it, upos, claimed, tried, now)
+        local score = item_free_for_slave(it, upos, claimed, tried, now, is_beast)
         if score and not is_training_weapon(it) and not is_ranged_weapon_item(it) then
             local st = it.subtype
             if st then
@@ -183,6 +192,13 @@ local function find_slave_weapon(u, upos, claimed, tried, now)
                 local is_pick = (ok_m and sm == mining_sk) or up:find('PICK', 1, true) ~= nil
                 local fits = (not ok_sz) or (type(minsz) ~= 'number') or (u_size >= minsz)
                 if not is_pick and fits then
+                    -- Big work beasts prefer heavy two-handed weapons (mauls, great axes, etc.).
+                    if is_beast and u_size >= 15000 then
+                        local ok_th, th = pcall(function() return st.two_handed end)
+                        if ok_th and type(th) == 'number' and th > 10000 then
+                            score = score - 50000000
+                        end
+                    end
                     if not best_score or score < best_score then
                         best, best_score = it, score
                     end
@@ -193,10 +209,11 @@ local function find_slave_weapon(u, upos, claimed, tried, now)
     return best
 end
 
-local function find_slave_shield(upos, claimed, tried, now)
+local function find_slave_shield(u, upos, claimed, tried, now)
+    local is_beast = slavery.is_work_beast(u)
     local best, best_score
     for _, it in ipairs(df.global.world.items.other.SHIELD) do
-        local score = item_free_for_slave(it, upos, claimed, tried, now)
+        local score = item_free_for_slave(it, upos, claimed, tried, now, is_beast)
         if score and (not best_score or score < best_score) then
             best, best_score = it, score
         end
@@ -221,11 +238,16 @@ local function armor_fits_unit(it, u)
 end
 
 local function find_slave_leather_armor(u, upos, claimed, tried, now)
+    local is_beast = slavery.is_work_beast(u)
     local best, best_score
     for _, it in ipairs(df.global.world.items.other.ARMOR) do
-        local score = item_free_for_slave(it, upos, claimed, tried, now)
-        if score and is_leather_material(it) and is_combat_armor_item(it)
+        local score = item_free_for_slave(it, upos, claimed, tried, now, is_beast)
+        local mat_ok = is_leather_material(it) or (is_beast and is_metal_material(it))
+        if score and mat_ok and is_combat_armor_item(it)
             and armor_fits_unit(it, u) then
+            if is_beast and is_metal_material(it) then
+                score = score - 50000000
+            end
             if not best_score or score < best_score then
                 best, best_score = it, score
             end
@@ -378,6 +400,10 @@ function get_role_uniform(role)
         return slavery.state.hunter_uniform_id ~= nil and slavery.state.hunter_uniform_id or -1
     elseif role == 'work' then
         return slavery.state.work_uniform_id ~= nil and slavery.state.work_uniform_id or -1
+    elseif role == 'beast_war' then
+        return slavery.state.beast_war_uniform_id ~= nil and slavery.state.beast_war_uniform_id or -1
+    elseif role == 'beast_work' then
+        return slavery.state.beast_work_uniform_id ~= nil and slavery.state.beast_work_uniform_id or -1
     end
     return -1
 end
@@ -392,13 +418,14 @@ function set_role_uniform(role, unif_id)
     elseif role == 'work' then
         -- Work slaves have no Unarmed choice: they never carry combat gear.
         slavery.state.work_uniform_id = (val >= 0) and val or -1
+    elseif role == 'beast_war' then
+        slavery.state.beast_war_uniform_id = val
+    elseif role == 'beast_work' then
+        slavery.state.beast_work_uniform_id = (val >= 0) and val or -1
     else
         return false
     end
-    for k in pairs(slavery.state.slaves) do
-        local uid = tonumber(k)
-        if uid then equip_cd[uid] = 0 end
-    end
+    equip_cd = {}
     slavery.save()
     return true
 end
@@ -426,6 +453,13 @@ function effective_slave_uniform(u)
     if not u then return -1 end
     local ov = slavery.state.slave_uniforms[tostring(u.id)]
     if ov ~= nil then return ov end
+    if slavery.is_work_beast(u) then
+        if u.profession == df.profession.TRAINED_WAR
+            or u.profession == df.profession.TRAINED_HUNTER then
+            return slavery.state.beast_war_uniform_id ~= nil and slavery.state.beast_war_uniform_id or -1
+        end
+        return slavery.state.beast_work_uniform_id ~= nil and slavery.state.beast_work_uniform_id or -1
+    end
     if u.profession == df.profession.TRAINED_WAR then
         return slavery.state.war_uniform_id ~= nil and slavery.state.war_uniform_id or -1
     elseif u.profession == df.profession.TRAINED_HUNTER then
@@ -498,6 +532,33 @@ local function read_uniform_entries(un, slot)
     return out
 end
 
+local function is_mining_pick_item(it)
+    if not it or it:getType() ~= df.item_type.WEAPON then return false end
+    local st = it.subtype
+    if not st then return false end
+    local ok_m, sm = pcall(function() return st.skill_melee end)
+    if ok_m and sm == df.job_skill.MINING then return true end
+    local ok_id, id = pcall(function() return st.id end)
+    return ok_id and id ~= nil and id:upper():find('PICK', 1, true) ~= nil
+end
+
+local function unit_has_labor_or_paused(u, labor_idx)
+    if not u or labor_idx == nil then return false end
+    if u.status and u.status.labors and u.status.labors[labor_idx] then
+        return true
+    end
+    local key = tostring(u.id)
+    for _, tbl in ipairs({ slavery.state.training_labors, slavery.state.deployed_labors }) do
+        local saved = tbl and tbl[key]
+        if saved then
+            for _, idx in ipairs(saved) do
+                if idx == labor_idx then return true end
+            end
+        end
+    end
+    return false
+end
+
 local function item_matches_uniform_entry(it, entry, require_mat)
     if not it or not entry then return false end
     local it_t = it:getType()
@@ -513,6 +574,8 @@ local function item_matches_uniform_entry(it, entry, require_mat)
     end
     if it_t == df.item_type.WEAPON then
         if is_training_weapon(it) then return false end
+        -- Don't let a carried mining pick satisfy a generic melee weapon slot.
+        if (want_sub == nil or want_sub < 0) and is_mining_pick_item(it) then return false end
         local ranged = is_ranged_weapon_item(it)
         if entry.ic_melee and ranged then return false end
         if entry.ic_ranged and not ranged then return false end
@@ -534,6 +597,7 @@ end
 
 local function drop_unwanted_combat_gear(u, keep_pred, keep_ranged)
     if not u or not u.uniform then return end
+    local keep_pick = unit_has_labor_or_paused(u, df.unit_labor.MINE)
     local drop_ids = {}
     local in_inv = {}
     for _, inv in ipairs(u.inventory) do
@@ -543,6 +607,7 @@ local function drop_unwanted_combat_gear(u, keep_pred, keep_ranged)
         local is_combat_item = false
         if t == df.item_type.WEAPON then
             is_combat_item = not (keep_ranged and is_ranged_weapon_item(it))
+                and not (keep_pick and is_mining_pick_item(it))
         elseif t == df.item_type.SHIELD then
             is_combat_item = true
         elseif WORN_ARMOR_TYPES[t] then
@@ -581,12 +646,14 @@ local function find_uniform_entry_item(u, upos, slot, entry, exact_mat, claimed,
     if not list_other then return nil end
     local u_size = u.body.size_info.size_cur
     if u_size <= 0 then u_size = 6000 end
+    local is_beast = slavery.is_work_beast(u)
     local mining_sk = df.job_skill.MINING
     local is_worn = WORN_ARMOR_TYPES[slot.item_type]
+    local explicit_sub = (entry.item_subtype ~= nil and entry.item_subtype >= 0)
 
     local best, best_score
     for _, it in ipairs(list_other) do
-        local score = item_free_for_slave(it, upos, claimed, tried, now)
+        local score = item_free_for_slave(it, upos, claimed, tried, now, is_beast)
         if score then
             local ok = true
             if slot.item_type == df.item_type.WEAPON then
@@ -594,7 +661,7 @@ local function find_uniform_entry_item(u, upos, slot, entry, exact_mat, claimed,
                 if is_training_weapon(it) then
                     ok = false
                 elseif ranged then
-                    if not entry.ic_ranged and (entry.item_subtype == nil or entry.item_subtype < 0) then
+                    if not entry.ic_ranged and not explicit_sub then
                         ok = false
                     end
                 else
@@ -602,7 +669,9 @@ local function find_uniform_entry_item(u, upos, slot, entry, exact_mat, claimed,
                     local ok_m, sm = pcall(function() return st and st.skill_melee end)
                     local ok_id, id = pcall(function() return st and st.id end)
                     local up = (ok_id and id) and id:upper() or ''
-                    local is_pick = (ok_m and sm == mining_sk) or up:find('PICK', 1, true) ~= nil
+                    -- Allow picks (e.g. Great Pick) only when explicitly specified in the uniform.
+                    local is_pick = (not explicit_sub)
+                        and ((ok_m and sm == mining_sk) or up:find('PICK', 1, true) ~= nil)
                     local ok_sz, minsz = pcall(function() return st and st.minimum_size end)
                     local fits = (not ok_sz) or (type(minsz) ~= 'number') or (u_size >= minsz)
                     if is_pick or not fits then ok = false end
@@ -791,9 +860,10 @@ local function equip_work_slave(u, now, claimed_cache)
     return equip_from_df_uniform(u, un, now, claimed_cache, true)
 end
 
--- Called by poll() for every slave: war and hunting slaves get combat gear,
--- the rest go to equip_work_slave() above.
+-- Called by poll() for every EQUIPS slave and work beast: war and hunting
+-- units get combat gear, the rest go to equip_work_slave() above.
 function equip_combat_slave(u, now, claimed_cache)
+    if not slavery.caste_flag(u, 'EQUIPS') then return claimed_cache end
     if u.profession ~= df.profession.TRAINED_WAR
         and u.profession ~= df.profession.TRAINED_HUNTER then
         return equip_work_slave(u, now, claimed_cache)
@@ -831,14 +901,17 @@ function equip_combat_slave(u, now, claimed_cache)
         end
     end
 
+    local u_size = u.body.size_info.size_cur
+    if u_size <= 0 then u_size = 6000 end
     local tried = equip_attempted[u.id]
-    local has_wep, has_shd, has_arm = false, false, false
+    local has_wep, has_shd, has_arm, has_2h = false, false, false, false
     local is_ranged = u.status.labors[df.unit_labor.HUNT] and true or false
     local function note_gear_item(it)
         local t = it:getType()
-        if t == df.item_type.WEAPON and not is_training_weapon(it) then
+        if t == df.item_type.WEAPON and not is_training_weapon(it) and not is_mining_pick_item(it) then
             has_wep = true
             if is_ranged_weapon_item(it) then is_ranged = true end
+            if is_two_handed_for(it, u_size) then has_2h = true end
         elseif t == df.item_type.SHIELD then
             has_shd = true
         elseif t == df.item_type.ARMOR and is_combat_armor_item(it)
@@ -902,10 +975,13 @@ function equip_combat_slave(u, now, claimed_cache)
     local picks = {}
     if not has_wep then
         local w = find_slave_weapon(u, upos, claimed_cache, tried, now)
-        if w then picks[#picks + 1] = w end
+        if w then
+            picks[#picks + 1] = w
+            if is_two_handed_for(w, u_size) then has_2h = true end
+        end
     end
-    if not has_shd then
-        local s = find_slave_shield(upos, claimed_cache, tried, now)
+    if not has_shd and not has_2h then
+        local s = find_slave_shield(u, upos, claimed_cache, tried, now)
         if s then picks[#picks + 1] = s end
     end
     if not has_arm then

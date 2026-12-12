@@ -1,0 +1,83 @@
+tile_page_playing_goblins_beasts
+
+[OBJECT:TILE_PAGE]
+
+[TILE_PAGE:PG_TROLL_ARMOR]
+	[FILE:images/troll_armor.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:192]
+
+[TILE_PAGE:PG_TROLL_ARMOR_EXTRA]
+	[FILE:images/troll_armor_extra.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:320]
+
+[TILE_PAGE:PG_OGRE_ARMOR]
+	[FILE:images/ogre_armor.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:256]
+
+[TILE_PAGE:PG_OGRE_WIELDABLES]
+	[FILE:images/ogre_wieldables.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:640]
+
+[TILE_PAGE:PG_OGRE_ARMOR_EXTRA]
+	[FILE:images/ogre_armor_extra.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:512]
+
+[TILE_PAGE:PG_OGRE_REGULAR_ARMOR]
+	[FILE:images/ogre_regular_armor.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:256]
+
+[TILE_PAGE:PG_OGRE_REGULAR_ARMOR_EXTRA]
+	[FILE:images/ogre_regular_armor_extra.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:512]
+
+[TILE_PAGE:PG_BONE_PILE]
+	[FILE:images/vanilla/bone_pile.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:32:64]
+
+[TILE_PAGE:PG_CREATURES_UNDERGROUND_LARGE]
+	[FILE:images/vanilla/creatures_underground_large.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:512:384]
+
+[TILE_PAGE:PG_CREATURES_MISC_BABIES]
+	[FILE:images/vanilla/creatures_misc_babies.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:96:320]
+
+[TILE_PAGE:PG_TROLL_BODY]
+	[FILE:images/vanilla/troll_body.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:576:256]
+
+[TILE_PAGE:PG_TROLL_SIEGE_SUPPLIES]
+	[FILE:images/vanilla/troll_siege_supplies.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:288:64]
+
+[TILE_PAGE:PG_WIELDABLES_WIDE]
+	[FILE:images/vanilla/wieldables_wide.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:896]
+
+[TILE_PAGE:PG_OGRES]
+	[FILE:images/vanilla/ogres.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:384:576]
+
+[TILE_PAGE:PG_OGRES_LIST_ICON]
+	[FILE:images/vanilla/ogres_list_icon.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:32:64]
+
+[TILE_PAGE:PG_OGRES_CORPSE]
+	[FILE:images/vanilla/ogres_corpse.png]
+	[TILE_DIM:32:32]
+	[PAGE_DIM_PIXELS:32:64]

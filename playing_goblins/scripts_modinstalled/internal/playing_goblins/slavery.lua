@@ -121,6 +121,9 @@ local function default_state()
         hunter_uniform_id = -1,
         -- Work slaves' uniform (-1 = DF's own clothing, >=0 = entity_uniform.id; uniforms.lua)
         work_uniform_id = -1,
+        -- Work beasts' uniforms (EQUIPS + CAN_LEARN fort beasts like Trolls and Blind Cave Ogres)
+        beast_war_uniform_id = -1,
+        beast_work_uniform_id = -1,
         slave_uniforms = {},
         -- [tostring(unit_id)] = true: freed babies kept caged until grown (cages.lua header)
         caged_freed = {},
@@ -166,6 +169,8 @@ local function load()
     if state.war_uniform_id == nil then state.war_uniform_id = -1 end
     if state.hunter_uniform_id == nil then state.hunter_uniform_id = -1 end
     if state.work_uniform_id == nil then state.work_uniform_id = -1 end
+    if state.beast_war_uniform_id == nil then state.beast_war_uniform_id = -1 end
+    if state.beast_work_uniform_id == nil then state.beast_work_uniform_id = -1 end
     state.slave_uniforms = state.slave_uniforms or {}
     state.caged_freed = state.caged_freed or {}
     state.releasing = state.releasing or {}
@@ -427,6 +432,21 @@ function is_breaking(u)
     return u ~= nil and state.breaking[tostring(u.id)] ~= nil
 end
 
+-- Fort-owned tame intelligent work beast (Troll, Blind Cave Ogre, Manera,
+-- or any modded CAN_LEARN evil/cave minion) — distinct from state.slaves.
+function is_work_beast(u)
+    if not goblin_fort or not u or is_slave(u) or is_breaking(u) then return false end
+    if dfhack.units.isDead(u) or not dfhack.units.isActive(u) then return false end
+    if u.civ_id ~= df.global.plotinfo.civ_id then return false end
+    if not u.flags1.tame or u.flags1.incoming or u.flags1.merchant or u.flags1.diplomat
+        or u.flags2.visitor or u.flags2.visitor_uninvited
+        or u.flags2.locked_in_for_trading then
+        return false
+    end
+    if dfhack.units.isCitizen(u, true) then return false end
+    return caste_flag(u, 'CAN_LEARN')
+end
+
 -- One of the fort's own: a citizen (an insane one too), a DF resident, a
 -- tame creature or one of our slaves, with no visitor flag. Our own civ's
 -- merchants, guards and emissaries carry our civ id too, so the civ alone
@@ -524,7 +544,7 @@ end
 -- they work both ways.
 function can_enslave(u)
     if not goblin_fort or not is_living_sapient(u) or not is_on_active_map(u)
-        or is_slave(u) or is_breaking(u) then
+        or is_slave(u) or is_breaking(u) or is_work_beast(u) then
         return false
     end
     return u.flags1.caged == true and not u.flags2.locked_in_for_trading
@@ -535,11 +555,11 @@ end
 -- (cages.lua CHAINS and MOVING A PRISONER).
 function can_move_off_chain(u)
     return goblin_fort and is_living_sapient(u) and is_on_active_map(u)
-        and not is_slave(u) and u.flags1.chained == true
+        and not is_slave(u) and not is_work_beast(u) and u.flags1.chained == true
 end
 
 -- Any living uncaged, unchained creature (including own slaves; excluding
--- fort-owned tame non-sapients, which already have native cage controls).
+-- fort-owned tame beasts, which already have native cage controls).
 function can_snatch(u)
     if not goblin_fort or not is_living_creature(u) or not is_on_active_map(u) then
         return false
@@ -549,6 +569,7 @@ function can_snatch(u)
     end
     -- On its way into a dungeon cage already: no snatch on top of the move.
     if is_moving(u) then return false end
+    if is_work_beast(u) then return false end
     local our_civ = df.global.plotinfo.civ_id
     if u.civ_id == our_civ and u.flags1.tame and not caste_flag(u, 'CAN_LEARN') then
         return false
@@ -689,6 +710,49 @@ local function poll()
                 if duty.enforce_combat_slave_duty(u) then changed = true end
                 claimed_gear = uniforms.equip_combat_slave(u, now, claimed_gear)
             end
+        end
+    end
+
+    -- 1-beast. Title casing, combat duty, and EQUIPS-gated uniforms for fort
+    -- work beasts (Trolls, Blind Cave Ogres, Maneras, and modded CAN_LEARN beasts).
+    for _, u in ipairs(df.global.world.units.active) do
+        if is_work_beast(u) then
+            local cr = df.global.world.raws.creatures.all[u.race]
+            local cs = cr and cr.caste[u.caste]
+            local rname = (cs and cs.caste_name and cs.caste_name[0] ~= '' and cs.caste_name[0])
+                or (cr and cr.name and cr.name[0]) or ''
+            if rname ~= '' then
+                local nice = (rname:gsub("(%a)([%w']*)", function(a, b)
+                    return a:upper() .. b:lower()
+                end))
+                local war_t, hunt_t = 'War ' .. nice, 'Hunting ' .. nice
+                local cur = u.custom_profession or ''
+                if cur == '' or cur == war_t or cur == hunt_t then
+                    local want = (u.profession == df.profession.TRAINED_WAR and war_t)
+                        or (u.profession == df.profession.TRAINED_HUNTER and hunt_t) or ''
+                    if cur ~= want then u.custom_profession = want end
+                end
+            end
+            if not u.flags1.caged and not u.flags1.chained then
+                if duty.enforce_combat_slave_duty(u) then changed = true end
+                if caste_flag(u, 'EQUIPS') then
+                    claimed_gear = uniforms.equip_combat_slave(u, now, claimed_gear)
+                end
+            end
+        end
+    end
+    for key in pairs(state.deployed_labors) do
+        local u = df.unit.find(tonumber(key))
+        if not u or dfhack.units.isDead(u) then
+            state.deployed_labors[key] = nil
+            changed = true
+        end
+    end
+    for key in pairs(state.slave_uniforms) do
+        local u = df.unit.find(tonumber(key))
+        if not u or dfhack.units.isDead(u) then
+            state.slave_uniforms[key] = nil
+            changed = true
         end
     end
 

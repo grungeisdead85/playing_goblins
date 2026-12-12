@@ -5,12 +5,11 @@ playing_goblins: a goblin civilization the player can embark with.
 Why a new entity
   Vanilla and AACO both supply ENTITY:EVIL, and they differ. A separate entity
   works under either, and leaves EVIL as the raiders it always was.
-  Only vanilla item IDs are listed here, so this loads under vanilla and
-  under any overhaul that keeps those IDs (AACO cuts and redefines every one
-  of them under the same ID). No overhaul named or detected. Checked in
-  an AACO world (2026-11-28): the goblin civ already held every item AACO's
-  EVIL permits (26 weapon types against EVIL's 24), so nothing extra is
-  needed to pick up an overhaul's gear.
+  Gear lists vanilla's items plus the AACO items AACO gives its own goblins
+  (AACO's EVIL), so a playable fort can make AACO gear when AACO is loaded.
+  Without AACO, DF writes one errorlog.txt line per missing item ID while
+  loading the raws and skips that entry. The vanilla items alone did not
+  give a fort AACO gear in an AACO world (seen in play 2026-12-11).
 
 Where the tokens come from
   Goblin culture (gear, symbols, ethics, values, sites, babysnatching): EVIL.
@@ -26,68 +25,144 @@ Where the tokens come from
 	[CREATURE:GOBLIN]
 	[TRANSLATION:GOBLIN]
 
-	Gear: EVIL's weapons and armour, plus training weapons for the barracks.
+	Gear: every weapon, ammo, armour and clothing item vanilla and AACO define, so a
+	playable goblin fort is not held back by what EVIL or AACO's EVIL happen to list.
+	Every wearable is COMMON on purpose: Fortress Mode only lets a civ craft items
+	marked COMMON, so UNCOMMON or RARE entries show up in the raws but can never be
+	made (masks went missing that way, 2026-12-11). Items AACO adds are skipped with
+	one errorlog.txt line each when AACO is not loaded.
+
+	Digging: the plain pick. The great pick (ITEM_WEAPON_PICK_GREAT) is not listed
+	here: goblins can never wield it (MINIMUM_SIZE 225000, a goblin is 60000), and
+	embark handed out great picks as the only diggers while it was listed
+	(2026-11-28). trade.lua adds it to the fort's civ in Fortress Mode for trolls
+	and ogres, and removes it again whenever no map is loaded so embark never sees it.
 	[DIGGER:ITEM_WEAPON_PICK]
-	No great pick (ITEM_WEAPON_PICK_GREAT, vanilla EVIL's digger for trolls
-	and ogres; AACO keeps it): its MINIMUM_SIZE is 225000 and a goblin is
-	60000, so goblins can never wield it. Embark handed out great picks while
-	it was listed here and nobody could dig (2026-11-28).
+
+	Large weapons for trolls, ogres and big goblins (PIKE, HALBERD, SWORD_2H, MAUL,
+	AXE_GREAT) are not listed here either: trade.lua adds them in Fortress Mode.
+	Under vanilla they need MINIMUM_SIZE 62500 (a grown goblin averages 60000);
+	AACO lowers that to 15000. Embark once handed out great axes as the
+	woodcutting axe (2026-11-28), so trade.lua removes the great axe and halberd
+	again whenever no map is loaded.
+
+	Weapons (vanilla)
 	[WEAPON:ITEM_WEAPON_WHIP]
+	[WEAPON:ITEM_WEAPON_SCOURGE]
 	[WEAPON:ITEM_WEAPON_AXE_BATTLE]
 	[WEAPON:ITEM_WEAPON_HAMMER_WAR]
 	[WEAPON:ITEM_WEAPON_SWORD_SHORT]
-	[WEAPON:ITEM_WEAPON_SPEAR]
-	[WEAPON:ITEM_WEAPON_MACE]
-	[WEAPON:ITEM_WEAPON_CROSSBOW]
-		[AMMO:ITEM_AMMO_BOLTS]
-	[WEAPON:ITEM_WEAPON_BOW]
-		[AMMO:ITEM_AMMO_ARROWS]
 	[WEAPON:ITEM_WEAPON_SWORD_LONG]
 	[WEAPON:ITEM_WEAPON_DAGGER_LARGE]
-	Left out of EVIL's list: PIKE, HALBERD, SWORD_2H, MAUL, AXE_GREAT. Each has
-	MINIMUM_SIZE 62500 and an average grown goblin is 60000, so only the
-	bigger goblins could swing one. Embark handed out great axes as the
-	woodcutting axe (2026-11-28). Same rule as gear.lua: only gear every
-	grown goblin can wield. EVIL keeps them for trolls and ogres.
-	[WEAPON:ITEM_WEAPON_SCOURGE]
+	[WEAPON:ITEM_WEAPON_SPEAR]
+	[WEAPON:ITEM_WEAPON_MACE]
 	[WEAPON:ITEM_WEAPON_FLAIL]
 	[WEAPON:ITEM_WEAPON_MORNINGSTAR]
 	[WEAPON:ITEM_WEAPON_SCIMITAR]
+	[WEAPON:ITEM_WEAPON_CROSSBOW]
+		[AMMO:ITEM_AMMO_BOLTS]
+		[AMMO:ITEM_AMMO_BOLTS_BROADHEAD]
+	[WEAPON:ITEM_WEAPON_BOW]
+		[AMMO:ITEM_AMMO_ARROWS]
+		[AMMO:ITEM_AMMO_ARROWS_BROADHEAD]
+	[WEAPON:ITEM_WEAPON_BLOWGUN]
+		[AMMO:ITEM_AMMO_BLOWDARTS]
+	[WEAPON:ITEM_WEAPON_AXE_TRAINING]
+	[WEAPON:ITEM_WEAPON_SWORD_SHORT_TRAINING]
+	[WEAPON:ITEM_WEAPON_SPEAR_TRAINING]
+
+	Weapons (AACO). All have MINIMUM_SIZE 15000, so every grown goblin can wield
+	them, and none is an embark hazard.
+	[WEAPON:ITEM_WEAPON_AXE_WAR]
+	[WEAPON:ITEM_WEAPON_AXE_DOUBLE]
+	[WEAPON:ITEM_WEAPON_HATCHET]
+	[WEAPON:ITEM_WEAPON_POLEAXE]
+	[WEAPON:ITEM_WEAPON_POLEHAMMER]
+	[WEAPON:ITEM_WEAPON_GLAIVE]
+	[WEAPON:ITEM_WEAPON_SWORD_ARMING]
+	[WEAPON:ITEM_WEAPON_SWORD_BASTARD]
+	[WEAPON:ITEM_WEAPON_SWORD_FALCHION]
+	[WEAPON:ITEM_WEAPON_SWORD_RAPIER]
+	[WEAPON:ITEM_WEAPON_LONGBOW]
+		[AMMO:ITEM_AMMO_ARROWS]
+		[AMMO:ITEM_AMMO_ARROWS_BROADHEAD]
+
+	Body (vanilla, then AACO)
 	[ARMOR:ITEM_ARMOR_BREASTPLATE:COMMON]
 	[ARMOR:ITEM_ARMOR_MAIL_SHIRT:COMMON]
 	[ARMOR:ITEM_ARMOR_LEATHER:COMMON]
 	[ARMOR:ITEM_ARMOR_CLOAK:COMMON]
+	[ARMOR:ITEM_ARMOR_CAPE:COMMON]
 	[ARMOR:ITEM_ARMOR_TUNIC:COMMON]
+	[ARMOR:ITEM_ARMOR_SHIRT:COMMON]
+	[ARMOR:ITEM_ARMOR_VEST:COMMON]
+	[ARMOR:ITEM_ARMOR_COAT:COMMON]
 	[ARMOR:ITEM_ARMOR_ROBE:COMMON]
+	[ARMOR:ITEM_ARMOR_DRESS:COMMON]
+	[ARMOR:ITEM_ARMOR_TOGA:COMMON]
+	[ARMOR:ITEM_ARMOR_SCALE_COAT:COMMON]
+	[ARMOR:ITEM_ARMOR_GAMBESON:COMMON]
+
+	Head (vanilla, then AACO)
 	[HELM:ITEM_HELM_HELM:COMMON]
 	[HELM:ITEM_HELM_CAP:COMMON]
 	[HELM:ITEM_HELM_HOOD:COMMON]
-	[HELM:ITEM_HELM_MASK:UNCOMMON]
+	[HELM:ITEM_HELM_MASK:COMMON]
+	[HELM:ITEM_HELM_TURBAN:COMMON]
+	[HELM:ITEM_HELM_SCARF_HEAD:COMMON]
+	[HELM:ITEM_HELM_VEIL_HEAD:COMMON]
+	[HELM:ITEM_HELM_VEIL_FACE:COMMON]
+	[HELM:ITEM_HELM_ARMINGCAP:COMMON]
+	[HELM:ITEM_HELM_COIF_OPEN:COMMON]
+	[HELM:ITEM_HELM_COIF_CLOSED:COMMON]
+	[HELM:ITEM_HELM_KETTLE:COMMON]
+	[HELM:ITEM_HELM_SPECTACLE:COMMON]
+	[HELM:ITEM_HELM_SLAYER:COMMON]
+	[HELM:ITEM_HELM_NASAL:COMMON]
+	[HELM:ITEM_HELM_FLATTOP_MASK:COMMON]
+
+	Hands, feet, legs (vanilla, then AACO)
 	[GLOVES:ITEM_GLOVES_GAUNTLETS:COMMON]
 	[GLOVES:ITEM_GLOVES_GLOVES:COMMON]
+	[GLOVES:ITEM_GLOVES_MITTENS:COMMON]
 	[SHOES:ITEM_SHOES_SHOES:COMMON]
 	[SHOES:ITEM_SHOES_BOOTS:COMMON]
 	[SHOES:ITEM_SHOES_BOOTS_LOW:COMMON]
 	[SHOES:ITEM_SHOES_SANDAL:COMMON]
 	[SHOES:ITEM_SHOES_SOCKS:COMMON]
+	[SHOES:ITEM_SHOES_CHAUSSE:COMMON]
 	[PANTS:ITEM_PANTS_PANTS:COMMON]
 	[PANTS:ITEM_PANTS_GREAVES:COMMON]
 	[PANTS:ITEM_PANTS_LEGGINGS:COMMON]
 	[PANTS:ITEM_PANTS_LOINCLOTH:COMMON]
+	[PANTS:ITEM_PANTS_BRAIES:COMMON]
+	[PANTS:ITEM_PANTS_THONG:COMMON]
+	[PANTS:ITEM_PANTS_SKIRT:COMMON]
+	[PANTS:ITEM_PANTS_SKIRT_SHORT:COMMON]
+	[PANTS:ITEM_PANTS_SKIRT_LONG:COMMON]
+
+	Shields (vanilla, then AACO)
 	[SHIELD:ITEM_SHIELD_SHIELD]
 	[SHIELD:ITEM_SHIELD_BUCKLER]
+	[SHIELD:ITEM_SHIELD_HEATER]
+
+	Siege, traps and toys
 	[SIEGEAMMO:ITEM_SIEGEAMMO_BALLISTA]
-	[TOY:ITEM_TOY_AXE]
 	[TRAPCOMP:ITEM_TRAPCOMP_GIANTAXEBLADE]
 	[TRAPCOMP:ITEM_TRAPCOMP_ENORMOUSCORKSCREW]
 	[TRAPCOMP:ITEM_TRAPCOMP_SPIKEDBALL]
 	[TRAPCOMP:ITEM_TRAPCOMP_LARGESERRATEDDISC]
 	[TRAPCOMP:ITEM_TRAPCOMP_MENACINGSPIKE]
-	[WEAPON:ITEM_WEAPON_AXE_TRAINING]
-	[WEAPON:ITEM_WEAPON_SWORD_SHORT_TRAINING]
-	[WEAPON:ITEM_WEAPON_SPEAR_TRAINING]
+	[TOY:ITEM_TOY_AXE]
+	[TOY:ITEM_TOY_BOAT]
+	[TOY:ITEM_TOY_HAMMER]
+	[TOY:ITEM_TOY_MINIFORGE]
+	[TOY:ITEM_TOY_PUZZLEBOX]
 
-	Tools: the full fort set from MOUNTAIN (jugs, pots, minecarts, books and the rest).
+	Tools: the full fort set from MOUNTAIN (jugs, pots, minecarts, books and the rest),
+	plus the kitchen and household tools other civs make. Left out: honeycomb (a hive
+	product, not something a workshop makes), and the helve and stone axe (adventure
+	mode knapping pieces).
 	[TOOL:ITEM_TOOL_NEST_BOX]
 	[TOOL:ITEM_TOOL_JUG]
 	[TOOL:ITEM_TOOL_LARGE_POT]
@@ -104,6 +179,17 @@ Where the tokens come from
 	[TOOL:ITEM_TOOL_DISPLAY_CASE]
 	[TOOL:ITEM_TOOL_ALTAR]
 	[TOOL:ITEM_TOOL_DIE]
+	[TOOL:ITEM_TOOL_BOWL]
+	[TOOL:ITEM_TOOL_CAULDRON]
+	[TOOL:ITEM_TOOL_LADLE]
+	[TOOL:ITEM_TOOL_MORTAR]
+	[TOOL:ITEM_TOOL_PESTLE]
+	[TOOL:ITEM_TOOL_POUCH]
+	[TOOL:ITEM_TOOL_KNIFE_CARVING]
+	[TOOL:ITEM_TOOL_KNIFE_BONING]
+	[TOOL:ITEM_TOOL_KNIFE_SLICING]
+	[TOOL:ITEM_TOOL_KNIFE_MEAT_CLEAVER]
+	[TOOL:ITEM_TOOL_FORK_CARVING]
 
 	[CLOTHING]
 	[SUBTERRANEAN_CLOTHING]

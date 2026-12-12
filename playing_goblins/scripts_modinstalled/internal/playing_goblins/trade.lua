@@ -164,26 +164,41 @@ local POLL_TICKS      = 10
 local CONFIG = {
     -- Dynamic petvalue:
     --   base  = (EQUIPS and CAN_LEARN) and 400 or 250; +100 if CAN_SPEAK
-    --   value = round_to_25(base + 1.5 * sqrt(adult_body_size))
+    --   value = round_to_25(base + 1.5 * sqrt(adult_body_size) + large_bonus)
+    --   large_bonus (EQUIPS + CAN_LEARN over 8000): min(600, 300 * ln(size / 8000))
     -- Measured benchmarks (adult_body_size is raw BODY_SIZE / 10 in memory):
-    --   KOBOLD 475, ANT_MAN 575, DWARF/ELF/GOBLIN/HUMAN 625, TROLL 625,
-    --   OGRE 1550, BLIND_CAVE_OGRE 1650 (vs HORSE 200, COW 300, ELEPHANT 500,
-    --   JABBERER 1500).
-    price_both_eq_learn = 400,
-    price_one_eq_learn  = 250,
-    price_can_speak     = 100,
-    price_size_coeff    = 1.5,
-    price_round_step    = 25,
+    --   MANERA 375, KOBOLD 475, ANT_MAN 575, DWARF/ELF/GOBLIN/HUMAN 625,
+    --   TROLL 975 (War 1950), BLIND_CAVE_OGRE 2250 (War 4500)
+    --   (vs HORSE 200, COW 300, ELEPHANT 500, JABBERER 1500).
+    price_both_eq_learn   = 400,
+    price_one_eq_learn    = 250,
+    price_can_speak       = 100,
+    price_size_coeff      = 1.5,
+    price_large_threshold = 8000,
+    price_large_log_coeff = 300,
+    price_large_bonus_cap = 600,
+    price_round_step      = 25,
 
     -- Humanoid-scale cap for caravan captive pools (excludes trolls/ogres).
-    max_captive_size    = 15000,
+    max_captive_size      = 15000,
 
     -- Arriving BABYSNATCHER caravan captive stock mix in goblin forts
     -- (remainder stay raw unbroken captives):
-    stock_chance_war    = 0.10, -- TRAINED_WAR (SemiWild, native 2x price)
-    stock_chance_hunter = 0.05, -- TRAINED_HUNTER (SemiWild, native 2x price)
-    stock_chance_slave  = 0.20, -- pre-broken STANDARD slave (SemiWild, 1x price)
+    stock_chance_war       = 0.10, -- TRAINED_WAR (SemiWild, native 2x price)
+    stock_chance_hunter    = 0.05, -- TRAINED_HUNTER (SemiWild, native 2x price)
+    stock_chance_slave     = 0.20, -- pre-broken STANDARD slave (SemiWild, 1x price)
+    stock_chance_war_beast = 0.20, -- TRAINED_WAR on arriving caravan minions (Troll/Ogre/Manera)
 }
+
+-- Heavy weapons unlocked in Fortress Mode for goblin forts (omitted from
+-- entity_playing_goblins.txt so embark never issues unwieldable picks/axes).
+local GOBLIN_HEAVY_WEAPONS = {
+    'ITEM_WEAPON_PIKE', 'ITEM_WEAPON_HALBERD', 'ITEM_WEAPON_SWORD_2H',
+    'ITEM_WEAPON_MAUL', 'ITEM_WEAPON_AXE_GREAT',
+}
+local GOBLIN_HEAVY_DIGGERS = { 'ITEM_WEAPON_PICK_GREAT' }
+local EMBARK_HAZARD_WEAPONS = { ITEM_WEAPON_HALBERD = true, ITEM_WEAPON_AXE_GREAT = true }
+local EMBARK_HAZARD_DIGGERS = { ITEM_WEAPON_PICK_GREAT = true }
 
 -- ==========================================
 -- STATE
@@ -194,6 +209,9 @@ local function default_state()
         --   unit_id, cage_id, orig_civ_id, caravan_ent_id, stock_kind
         -- }
         tracked_captives = {},
+        -- [tostring(unit_id)] = { unit_id, cage_id, caravan_ent_id }
+        -- Incoming caravan work beasts (minion_races: Troll, Blind Cave Ogre, Manera).
+        tracked_minions  = {},
         -- [tostring(unit_id)] = {
         --   unit_id, cage_id, buyer_civ_id, was_slave, orig_civ_id
         -- }
@@ -217,6 +235,7 @@ babysnatcher_fort = babysnatcher_fort or false
 last_priced_races = last_priced_races or 0
 last_populated_civs = last_populated_civs or 0
 migrant_paused_civ = migrant_paused_civ or false
+temp_entity_races = temp_entity_races or {}
 
 local function save()
     if dfhack.isMapLoaded() and dfhack.world.isFortressMode() then
@@ -228,6 +247,7 @@ local function load()
     state = default_state()
     utils.assign(state, dfhack.persistent.getSiteData(SITE_KEY, {}))
     state.tracked_captives = state.tracked_captives or {}
+    state.tracked_minions  = state.tracked_minions or {}
     state.sold_captives    = state.sold_captives or {}
     state.seen_incoming    = state.seen_incoming or {}
     state.temp_pet_exotic  = state.temp_pet_exotic or {}
@@ -301,6 +321,23 @@ local function is_captive_pair(race_id, caste_idx)
     return is_captive_caste(cr.caste[caste_idx], race_id, caste_idx)
 end
 
+-- True when (race_id, caste_idx) is one of ent's non-raw-pet minion_races
+-- (e.g. TROLL, BLIND_CAVE_OGRE, MANERA from USE_EVIL_ANIMALS).
+local function is_entity_minion_pair(ent, race_id, caste_idx)
+    if not ent or not ent.resources or not ent.resources.animals then return false end
+    local cr = df.global.world.raws.creatures.all[race_id]
+    local caste = cr and cr.caste[caste_idx]
+    if not caste or is_raw_pet_caste(caste, race_id, caste_idx) then return false end
+    local a = ent.resources.animals
+    if not a.minion_races or #a.minion_races ~= #a.minion_castes then return false end
+    for i = 0, #a.minion_races - 1 do
+        if a.minion_races[i] == race_id and a.minion_castes[i] == caste_idx then
+            return true
+        end
+    end
+    return false
+end
+
 -- ==========================================
 -- 1. DYNAMIC PETVALUE PRICING (SC_WORLD_LOADED + start)
 -- ==========================================
@@ -320,8 +357,135 @@ local function compute_caste_petvalue(caste)
     end
 
     local raw_val = base + CONFIG.price_size_coeff * math.sqrt(math.max(0, adult_size))
+    if eq and ln and adult_size > CONFIG.price_large_threshold then
+        local bonus = CONFIG.price_large_log_coeff
+            * math.log(adult_size / CONFIG.price_large_threshold)
+        raw_val = raw_val + math.min(CONFIG.price_large_bonus_cap, bonus)
+    end
     local step = CONFIG.price_round_step
     return math.floor((raw_val + (step / 2)) / step) * step
+end
+
+-- ==========================================
+-- 1B. HEAVY WEAPON UNLOCK FOR GOBLIN FORTS (EMBARK-SAFE)
+-- ==========================================
+local function weapon_subtype_by_id(id_str)
+    for idx, wd in ipairs(df.global.world.raws.itemdefs.weapons) do
+        if wd.id == id_str then return idx end
+    end
+    return nil
+end
+
+local function append_unique_i16(vec, val)
+    if not vec or val == nil then return false end
+    for i = 0, #vec - 1 do
+        if vec[i] == val then return false end
+    end
+    vec:insert('#', val)
+    return true
+end
+
+local function unlock_goblin_heavy_weapons()
+    if not dfhack.isMapLoaded() then return end
+    local civ = df.historical_entity.find(df.global.plotinfo.civ_id)
+    local cr = civ and df.global.world.raws.creatures.all[civ.race]
+    if not (cr and cr.creature_id == 'GOBLIN') then return end
+    local grp = df.historical_entity.find(df.global.plotinfo.group_id)
+    for _, ent in ipairs({ civ, grp }) do
+        if ent and ent.resources then
+            for _, wid in ipairs(GOBLIN_HEAVY_WEAPONS) do
+                append_unique_i16(ent.resources.weapon_type, weapon_subtype_by_id(wid))
+            end
+            for _, did in ipairs(GOBLIN_HEAVY_DIGGERS) do
+                append_unique_i16(ent.resources.digger_type, weapon_subtype_by_id(did))
+            end
+        end
+    end
+end
+
+-- Strips embark-hazardous heavy tools (Great Pick, Great Axe, Halberd) from
+-- GOBLIN_PLAYABLE civs outside Fortress Mode so a later embark never hands
+-- goblins unwieldable starting picks or woodcutting axes.
+local function strip_embark_hazard_weapons()
+    if not dfhack.isWorldLoaded() then return end
+    local wds = df.global.world.raws.itemdefs.weapons
+    for _, ent in ipairs(df.global.world.entities.all) do
+        if ent.type == df.historical_entity_type.Civilization
+            and ent.entity_raw and ent.entity_raw.code == 'GOBLIN_PLAYABLE'
+            and ent.resources then
+            local wt = ent.resources.weapon_type
+            for i = #wt - 1, 0, -1 do
+                local wd = wds[wt[i]]
+                if wd and EMBARK_HAZARD_WEAPONS[wd.id] then wt:erase(i) end
+            end
+            local dt = ent.resources.digger_type
+            for i = #dt - 1, 0, -1 do
+                local wd = wds[dt[i]]
+                if wd and EMBARK_HAZARD_DIGGERS[wd.id] then dt:erase(i) end
+            end
+        end
+    end
+end
+
+-- Exposes EQUIPS + CAN_LEARN work-beast minion races (across all BABYSNATCHER
+-- civs in the world) plus any caged, tame, or enslaved race in the fort in DF's
+-- Forge / Work Order "Specify size" armor menu (gated on OCCURS_AS_ENTITY_RACE).
+-- Restored on map unload so worldgen and non-goblin embarks stay untouched.
+local function enable_armor_sizing_race(race_id)
+    local fl_idx = df.creature_raw_flags.OCCURS_AS_ENTITY_RACE
+    if fl_idx == nil then return end
+    local cr = df.global.world.raws.creatures.all[race_id]
+    if not cr or cr.flags[fl_idx] then return end
+    local can_equip = false
+    for idx = 0, #cr.caste - 1 do
+        local c = cr.caste[idx]
+        if has_caste_flag(c, 'EQUIPS') and has_caste_flag(c, 'CAN_LEARN') then
+            can_equip = true
+            break
+        end
+    end
+    if can_equip then
+        cr.flags[fl_idx] = true
+        temp_entity_races[race_id] = true
+    end
+end
+
+local function unlock_work_beast_armor_sizing()
+    if not dfhack.isMapLoaded() then return end
+    local civ = df.historical_entity.find(df.global.plotinfo.civ_id)
+    local cr_civ = civ and df.global.world.raws.creatures.all[civ.race]
+    if not (cr_civ and cr_civ.creature_id == 'GOBLIN') then return end
+
+    for _, ent in ipairs(df.global.world.entities.all) do
+        if ent.type == df.historical_entity_type.Civilization
+            and ent.entity_raw and is_babysnatcher_raw(ent.entity_raw) then
+            local a = ent.resources and ent.resources.animals
+            if a and a.minion_races then
+                for i = 0, #a.minion_races - 1 do
+                    enable_armor_sizing_race(a.minion_races[i])
+                end
+            end
+        end
+    end
+    for _, u in ipairs(df.global.world.units.active) do
+        if not dfhack.units.isDead(u)
+            and (u.flags1.caged or (u.civ_id == civ.id and u.flags1.tame)) then
+            enable_armor_sizing_race(u.race)
+        end
+    end
+end
+
+local function restore_work_beast_armor_sizing()
+    local fl_idx = df.creature_raw_flags.OCCURS_AS_ENTITY_RACE
+    if fl_idx == nil or not dfhack.isWorldLoaded() then
+        temp_entity_races = {}
+        return
+    end
+    for race_id in pairs(temp_entity_races) do
+        local cr = df.global.world.raws.creatures.all[race_id]
+        if cr then cr.flags[fl_idx] = false end
+        temp_entity_races[race_id] = nil
+    end
 end
 
 function apply_petvalues()
@@ -377,7 +541,8 @@ local function strip_entity_captive_pets(ent, keep_sell_prices)
     if not a or #a.pet_races == 0 or #a.pet_races ~= #a.pet_castes then return 0 end
     local removed = 0
     for i = #a.pet_races - 1, 0, -1 do
-        if is_captive_pair(a.pet_races[i], a.pet_castes[i]) then
+        local r, c = a.pet_races[i], a.pet_castes[i]
+        if is_captive_pair(r, c) or is_entity_minion_pair(ent, r, c) then
             a.pet_races:erase(i)
             a.pet_castes:erase(i)
             removed = removed + 1
@@ -508,6 +673,23 @@ local function populate_entity_captive_pets(ent, surface_non_bs, surface_thief, 
     end
     if #cavern > 0 then
         add_race_castes(cavern[(ent.id % #cavern) + 1])
+    end
+
+    -- Also expose the civ's own work beasts (minion_races: Troll, Blind Cave
+    -- Ogre, Manera, and modded USE_EVIL_ANIMALS minions) to DF's caravan
+    -- goods loader and Emissary trade-agreement list.
+    if a.minion_races and #a.minion_races == #a.minion_castes then
+        for i = 0, #a.minion_races - 1 do
+            local r, c = a.minion_races[i], a.minion_castes[i]
+            local cr = df.global.world.raws.creatures.all[r]
+            local caste = cr and cr.caste[c]
+            local k = r .. ':' .. c
+            if caste and not is_raw_pet_caste(caste, r, c) and not existing[k] then
+                a.pet_races:insert('#', r)
+                a.pet_castes:insert('#', c)
+                existing[k] = true
+            end
+        end
     end
 
     sync_caravan_sell_prices(ent.id, #a.pet_races)
@@ -977,36 +1159,62 @@ local function poll()
     local changed = false
     local sl = get_slavery_mod()
     local lk = get_links_mod()
+    local our_civ_id = df.global.plotinfo.civ_id
     local active_units = {}
     for _, au in ipairs(df.global.world.units.active) do
         active_units[au.id] = true
+        if not dfhack.units.isDead(au)
+            and (au.flags1.caged or (au.civ_id == our_civ_id and au.flags1.tame)) then
+            enable_armor_sizing_race(au.race)
+        end
     end
 
-    -- 1. Register any DF-spawned sapient captives carried by BABYSNATCHER caravans.
+    local our_civ_ent = df.historical_entity.find(df.global.plotinfo.civ_id)
+
+    -- 1. Register any DF-spawned sapient captives or work beasts carried by BABYSNATCHER caravans.
     for _, car in ipairs(df.global.plotinfo.caravans) do
-        if is_babysnatcher_entity(car.entity) then
+        local is_bs, car_ent = is_babysnatcher_entity(car.entity)
+        if is_bs then
             for _, uid in ipairs(car.animals) do
                 local key = tostring(uid)
                 if not state.tracked_captives[key]
+                    and not state.tracked_minions[key]
                     and not state.sold_captives[key]
                     and not state.seen_incoming[key] then
                     local u = df.unit.find(uid)
                     if u and not dfhack.units.isDead(u) and u.flags1.caged
-                        and u.flags2.locked_in_for_trading
-                        and is_captive_pair(u.race, u.caste) then
+                        and u.flags2.locked_in_for_trading then
                         local cage = dfhack.units.getContainer(u)
                         if cage and cage:getType() == df.item_type.CAGE and cage.flags.trader then
-                            local kind = roll_caravan_stock_kind(u)
-                            state.tracked_captives[key] = {
-                                unit_id        = u.id,
-                                cage_id        = cage.id,
-                                orig_civ_id    = pick_foreign_civ_for_race(u.race, car.entity),
-                                caravan_ent_id = car.entity,
-                                stock_kind     = kind,
-                            }
-                            state.seen_incoming[key] = true
-                            state.stats.seen = (state.stats.seen or 0) + 1
-                            changed = true
+                            if is_captive_pair(u.race, u.caste) then
+                                local kind = roll_caravan_stock_kind(u)
+                                state.tracked_captives[key] = {
+                                    unit_id        = u.id,
+                                    cage_id        = cage.id,
+                                    orig_civ_id    = pick_foreign_civ_for_race(u.race, car.entity),
+                                    caravan_ent_id = car.entity,
+                                    stock_kind     = kind,
+                                }
+                                state.seen_incoming[key] = true
+                                state.stats.seen = (state.stats.seen or 0) + 1
+                                changed = true
+                            elseif is_entity_minion_pair(car_ent, u.race, u.caste) then
+                                local cr = df.global.world.raws.creatures.all[u.race]
+                                local caste = cr and cr.caste[u.caste]
+                                if caste and has_caste_flag(caste, 'TRAINABLE_WAR')
+                                    and u.profession == df.profession.STANDARD
+                                    and math.random() < CONFIG.stock_chance_war_beast then
+                                    u.profession = df.profession.TRAINED_WAR
+                                    u.profession2 = df.profession.TRAINED_WAR
+                                end
+                                state.tracked_minions[key] = {
+                                    unit_id        = u.id,
+                                    cage_id        = cage.id,
+                                    caravan_ent_id = car.entity,
+                                }
+                                state.seen_incoming[key] = true
+                                changed = true
+                            end
                         end
                     end
                 end
@@ -1036,6 +1244,45 @@ local function poll()
         end
     end
 
+    -- 2b. Finalize bought/seized caravan work beasts (Trolls, Blind Cave Ogres, Maneras):
+    -- keep Domesticated tame fort ownership and repair (-30000,-30000,-30000) pos.
+    for key, entry in pairs(state.tracked_minions) do
+        local u    = df.unit.find(entry.unit_id)
+        local cage = df.item.find(entry.cage_id)
+
+        if not u or not active_units[u.id] or dfhack.units.isDead(u) or u.flags1.inactive
+            or u.flags2.cleanup_1 or u.flags2.cleanup_2 or not u.flags1.caged then
+            state.tracked_minions[key] = nil
+            changed = true
+        elseif not cage or not cage.flags.trader or not u.flags2.locked_in_for_trading
+            or (not cage.flags.in_inventory and not caravan_present(entry.caravan_ent_id)) then
+            if cage then
+                cage.flags.trader  = false
+                cage.flags.foreign = false
+                if u.pos.x < 0 or u.pos.y < 0 or u.pos.z < 0 then
+                    local cx, cy, cz = dfhack.items.getPosition(cage)
+                    if cx then
+                        u.pos.x, u.pos.y, u.pos.z = cx, cy, cz
+                        if u.idle_area then
+                            u.idle_area.x, u.idle_area.y, u.idle_area.z = cx, cy, cz
+                        end
+                    end
+                end
+            end
+            u.civ_id = df.global.plotinfo.civ_id
+            u.flags1.tame = true
+            u.flags1.forest = false
+            u.flags1.incoming = false
+            u.flags1.merchant = false
+            u.flags2.locked_in_for_trading = false
+            u.training_level = df.animal_training_level.Domesticated
+            remove_misc_trait(u, df.misc_trait_type.RevertWildTimer)
+            flush_rel_map(u)
+            state.tracked_minions[key] = nil
+            changed = true
+        end
+    end
+
     -- 3. Detect fort prisoners or slaves sold to a caravan (cage flipped to trader).
     for _, cage in ipairs(df.global.world.items.other.CAGE) do
         if cage.flags.trader then
@@ -1044,7 +1291,9 @@ local function poll()
                 if df.general_ref_contains_unitst:is_instance(ref) then
                     local uid = ref.unit_id
                     local key = tostring(uid)
-                    if not state.tracked_captives[key] and not state.sold_captives[key] then
+                    if not state.tracked_captives[key]
+                        and not state.tracked_minions[key]
+                        and not state.sold_captives[key] then
                         local u = df.unit.find(uid)
                         if u and active_units[u.id] and not dfhack.units.isDead(u) and not u.flags1.inactive
                             and not u.flags1.incoming
@@ -1052,10 +1301,13 @@ local function poll()
                             and u.flags1.caged then
                             local cr = df.global.world.raws.creatures.all[u.race]
                             local caste = cr and cr.caste[u.caste]
-                            -- Exclude PET/PET_EXOTIC creatures (Trolls, Blind Cave Ogres);
-                            -- incoming sapients are already in tracked_captives from step 1.
+                            local is_beast = (sl ~= nil and sl.is_work_beast and sl.is_work_beast(u))
+                                or is_entity_minion_pair(our_civ_ent, u.race, u.caste)
+                            -- Exclude PET/PET_EXOTIC creatures and work beasts (Trolls,
+                            -- Blind Cave Ogres, Maneras); DF exports them cleanly on its own.
                             if caste and has_caste_flag(caste, 'CAN_LEARN')
-                                and not is_raw_pet_caste(caste, u.race, u.caste) then
+                                and not is_raw_pet_caste(caste, u.race, u.caste)
+                                and not is_beast then
                                 local was_slave = (sl ~= nil and sl.is_slave and sl.is_slave(u)) and true or false
                                 if sl and sl.on_captive_sold_pending then
                                     sl.on_captive_sold_pending(u)
@@ -1136,6 +1388,8 @@ function on_world_loaded()
     apply_petvalues()
     if not dfhack.isMapLoaded() then
         strip_captive_pets()
+        strip_embark_hazard_weapons()
+        restore_work_beast_armor_sizing()
     end
 end
 
@@ -1146,6 +1400,8 @@ function start()
     if restore_temp_clear_bs() then restored = true end
     if restored then save() end
     apply_petvalues()
+    unlock_goblin_heavy_weapons()
+    unlock_work_beast_armor_sizing()
     babysnatcher_fort = read_babysnatcher_fort()
     if babysnatcher_fort then
         populate_captive_pets()
@@ -1173,6 +1429,8 @@ function stop()
     restore_temp_pet_exotic()
     restore_temp_clear_bs()
     strip_captive_pets()
+    strip_embark_hazard_weapons()
+    restore_work_beast_armor_sizing()
     running = false
 end
 

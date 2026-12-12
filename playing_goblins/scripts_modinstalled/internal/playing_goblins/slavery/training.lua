@@ -121,6 +121,7 @@
 
 -- The files this one calls (slavery.lua header: HOW THE FILES TALK).
 local slavery    = reqscript('internal/playing_goblins/slavery')
+local links      = reqscript('internal/playing_goblins/slavery/links')
 local duty       = reqscript('internal/playing_goblins/slavery/duty')
 local snatching  = reqscript('internal/playing_goblins/slavery/snatching')
 local repeatUtil = require('repeat-util')
@@ -210,8 +211,12 @@ end
 -- ==========================================
 -- HELPERS: ELIGIBILITY, ZONES, GEAR, PARTICIPANTS
 -- ==========================================
+-- Covers both combat slaves and CAN_LEARN combat work beasts (War Trolls,
+-- War Blind Cave Ogres, War Maneras, and modded intelligent war beasts).
 local function is_combat_slave(u)
-    if not u or not slavery.is_slave(u) then return false end
+    if not u or not (slavery.is_slave(u) or slavery.is_work_beast(u)) then
+        return false
+    end
     return u.profession == df.profession.TRAINED_WAR
         or u.profession == df.profession.TRAINED_HUNTER
 end
@@ -1160,22 +1165,45 @@ function poll()
         start_watch()
     end
 
-    -- 2. Gather eligible combat slaves not currently training.
+    -- 2. Gather eligible combat slaves and CAN_LEARN combat work beasts.
     local handler_waiting = {}   -- { u=, barracks= }
     local auto_melee_pool = {}   -- { u=, barracks= }
-
+    local trainees, seen_trainee = {}, {}
     for key in pairs(slavery.state.slaves) do
         local u = df.unit.find(tonumber(key))
-        if u and not slavery.state.training[key] and slavery.state.training_labors[key] then
+        if u then
+            trainees[#trainees + 1] = u
+            seen_trainee[u.id] = true
+        end
+    end
+    for _, u in ipairs(df.global.world.units.active) do
+        if not seen_trainee[u.id] and slavery.is_work_beast(u) then
+            trainees[#trainees + 1] = u
+            seen_trainee[u.id] = true
+        end
+    end
+    -- Restore orphaned training_labors for any unit no longer in training.
+    for key in pairs(slavery.state.training_labors) do
+        if not slavery.state.training[key] then
+            local u = df.unit.find(tonumber(key))
             if restore_training_labors(u, key) then changed = true end
         end
-        if u and not dfhack.units.isDead(u) then
+    end
+
+    for _, u in ipairs(trainees) do
+        local key = tostring(u.id)
+        if not dfhack.units.isDead(u) then
             clear_stale_meeting(u)
             if is_combat_slave(u) then
                 purge_mismatched_ammo(u)
+                -- Embarked/born work beasts start at hf = -1; promote once
+                -- war/hunting trained so DF's barracks participant arrays accept them.
+                if slavery.is_work_beast(u) and u.hist_figure_id < 0 then
+                    links.promote_to_histfig(u)
+                end
             end
         end
-        if u and is_combat_slave(u) and not slavery.state.training[key]
+        if is_combat_slave(u) and not slavery.state.training[key]
             and now >= (rejoin_cd[u.id] or 0) then
             local handler = duty.effective_combat_handler(u)
             local h_act, h_ev = handler_training_event(handler)

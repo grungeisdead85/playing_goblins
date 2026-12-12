@@ -213,7 +213,7 @@ end
 
 function enforce_combat_slave_duty(u)
     local key = tostring(u.id)
-    if u.status.labors[df.unit_labor.ANIMALTRAIN] then
+    if slavery.is_slave(u) and u.status.labors[df.unit_labor.ANIMALTRAIN] then
         u.status.labors[df.unit_labor.ANIMALTRAIN] = false
     end
 
@@ -282,7 +282,7 @@ function enforce_combat_slave_duty(u)
                 end
             end
         end
-        if deployed and active_now and now >= (combat_duty_cd[u.id] or 0) then
+        if deployed and active_now and slavery.is_slave(u) and now >= (combat_duty_cd[u.id] or 0) then
             local fol_opp = handler and (handler.opponent and handler.opponent.unit_id or -1) >= 0
             local fol_hunt = handler and handler.job.current_job
                 and handler.job.current_job.job_type == df.job_type.Hunt
@@ -323,7 +323,9 @@ function sync_combat_train_jobs()
     local want = {}
     local tr = df.global.plotinfo.training.training_assignments
     for _, a in ipairs(tr) do
-        if slavery.state.slaves[tostring(a.animal_id)] and has_combat_train_flag(a.flags) then
+        if (slavery.state.slaves[tostring(a.animal_id)]
+            or slavery.is_work_beast(df.unit.find(a.animal_id)))
+            and has_combat_train_flag(a.flags) then
             want[a.animal_id] = true
         end
     end

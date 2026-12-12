@@ -223,6 +223,37 @@ local SWITCHES = {
       end,
       get = function() return slavery.get_role_uniform('work') end,
       set = function(v) slavery.set_role_uniform('work', v) end },
+    { id = 'beast_war_uniform', label = 'War beast uniform:',
+      goblin_only = true,
+      dynamic_options = function()
+          local opts = {
+              { label = 'Default', value = -1, pen = COLOR_GREY },
+              { label = 'Unarmed', value = -2, pen = COLOR_BROWN },
+          }
+          if slavery and slavery.list_uniform_options then
+              for _, uo in ipairs(slavery.list_uniform_options()) do
+                  opts[#opts + 1] = { label = uo.name, value = uo.id, pen = COLOR_YELLOW }
+              end
+          end
+          return opts
+      end,
+      get = function() return slavery.get_role_uniform('beast_war') end,
+      set = function(v) slavery.set_role_uniform('beast_war', v) end },
+    { id = 'beast_work_uniform', label = 'Work beast uniform:',
+      goblin_only = true,
+      dynamic_options = function()
+          local opts = {
+              { label = 'Default', value = -1, pen = COLOR_GREY },
+          }
+          if slavery and slavery.list_uniform_options then
+              for _, uo in ipairs(slavery.list_uniform_options()) do
+                  opts[#opts + 1] = { label = uo.name, value = uo.id, pen = COLOR_YELLOW }
+              end
+          end
+          return opts
+      end,
+      get = function() return slavery.get_role_uniform('beast_work') end,
+      set = function(v) slavery.set_role_uniform('beast_work', v) end },
 }
 
 GoblinSwitches = defclass(GoblinSwitches, overlay.OverlayWidget)
@@ -232,7 +263,7 @@ GoblinSwitches.ATTRS{
     default_enabled = true,
     viewscreens = 'dwarfmode/Info/LABOR/STANDING_ORDERS/AUTOMATED_WORKSHOPS',
     frame = { w = 46, h = #SWITCHES + 1 },
-    version = '6',
+    version = '7',
     visible = function() return active and butchery ~= nil and diet ~= nil and slavery ~= nil end,
 }
 
@@ -1096,15 +1127,18 @@ OVERLAY_WIDGETS = {
 }
 
 local function is_combat_slave_unit(u)
-    if not u or not slavery or not slavery.is_slave(u) then return false end
+    if not u or not slavery then return false end
+    if not (slavery.is_slave(u) or slavery.is_work_beast(u)) then return false end
     return u.profession == df.profession.TRAINED_WAR
         or u.profession == df.profession.TRAINED_HUNTER
 end
 
--- Any grown slave can have a uniform (uniforms.lua header); only combat
--- slaves get the Unarmed choice.
+-- Any grown EQUIPS slave or work beast can have a uniform (uniforms.lua header);
+-- only combat slaves / combat work beasts get the Unarmed choice.
 local function is_uniform_slave_unit(u)
-    if not u or not slavery or not slavery.is_slave(u) then return false end
+    if not u or not slavery then return false end
+    if not (slavery.is_slave(u) or slavery.is_work_beast(u)) then return false end
+    if not slavery.caste_flag(u, 'EQUIPS') then return false end
     return u.profession ~= df.profession.BABY and u.profession ~= df.profession.CHILD
 end
 
