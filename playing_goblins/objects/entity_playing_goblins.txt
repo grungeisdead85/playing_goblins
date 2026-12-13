@@ -108,10 +108,9 @@ Where the tokens come from
 	[HELM:ITEM_HELM_CAP:COMMON]
 	[HELM:ITEM_HELM_HOOD:COMMON]
 	[HELM:ITEM_HELM_MASK:COMMON]
-	[HELM:ITEM_HELM_TURBAN:COMMON]
-	[HELM:ITEM_HELM_SCARF_HEAD:COMMON]
-	[HELM:ITEM_HELM_VEIL_HEAD:COMMON]
-	[HELM:ITEM_HELM_VEIL_FACE:COMMON]
+	No turban, head scarf or veils: COMMON is the only rarity a fort can craft, but it
+	also makes world generation dress the civ in it, and every goblin ended up in a
+	veil and turban (seen in play 2026-12-12). AACO's goblin list leaves them out too.
 	[HELM:ITEM_HELM_ARMINGCAP:COMMON]
 	[HELM:ITEM_HELM_COIF_OPEN:COMMON]
 	[HELM:ITEM_HELM_COIF_CLOSED:COMMON]

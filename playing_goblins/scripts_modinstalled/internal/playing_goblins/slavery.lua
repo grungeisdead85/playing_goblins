@@ -624,6 +624,9 @@ function on_captive_sold_pending(u) return breaking.on_captive_sold_pending(u) e
 function on_slave_reclaimed_from_trader(u) return breaking.on_slave_reclaimed_from_trader(u) end
 function on_slave_sold_departed(u) return breaking.on_slave_sold_departed(u) end
 function set_snatch(u, on) return snatching.set_snatch(u, on) end
+function take_raid_captive(u, orig_civ, from_site)
+    return snatching.take_raid_captive(u, orig_civ, from_site)
+end
 function enslave_block_reason(u) return cages.enslave_block_reason(u) end
 function move_to_dungeon(u) return cages.move_to_dungeon(u) end
 function snatch_block_reason(u) return cages.snatch_block_reason(u) end

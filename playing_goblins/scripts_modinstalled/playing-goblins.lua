@@ -50,6 +50,7 @@ local butchery = nil
 local diet = nil
 local slavery = nil
 local trade = nil
+local raids = nil
 
 local function mod_active_here()
     local ok, list = pcall(scriptmanager.get_active_mods)
@@ -84,6 +85,9 @@ local function start()
         diet.start()
         slavery.start()
         trade.start()
+        -- Raid captives (raids.lua). After slavery, which it hands captives to.
+        raids = reqscript('internal/playing_goblins/raids')
+        raids.start()
     end)
     if ok then
         active = true
@@ -92,7 +96,8 @@ local function start()
         if diet then pcall(diet.stop) end
         if slavery then pcall(slavery.stop) end
         if trade then pcall(trade.stop) end
-        butchery, diet, slavery, trade = nil, nil, nil, nil
+        if raids then pcall(raids.stop) end
+        butchery, diet, slavery, trade, raids = nil, nil, nil, nil, nil
         dfhack.printerr('playing_goblins: could not start: ' .. tostring(err))
     end
 end
@@ -104,7 +109,8 @@ local function stop()
     if diet then pcall(diet.stop) end
     if slavery then pcall(slavery.stop) end
     if trade then pcall(trade.stop) end
-    butchery, diet, slavery, trade = nil, nil, nil, nil
+    if raids then pcall(raids.stop) end
+    butchery, diet, slavery, trade, raids = nil, nil, nil, nil, nil
 end
 
 dfhack.onStateChange[HOOK] = function(sc)
@@ -1213,6 +1219,177 @@ function SlaveUniform:render(dc)
 end
 
 OVERLAY_WIDGETS.slaveuniform = SlaveUniform
+
+-- ==========================================
+-- TAKE PRISONERS: THE RAID SWITCH ON DF'S MISSION SCREEN
+-- ==========================================
+-- One button under DF's own raid options on the world map's mission screen
+-- (focus world/MISSION_DETAILS, read in play 2026-12-12), in a small panel
+-- of its own like theirs: a gold-edged dark panel holding a button drawn
+-- with DF's own button art, the green one when on, the grey one when off.
+-- Click it or press Ctrl+P. Shown only for a raid of ours set to Raid,
+-- Pillage or Raze; what it does is in raids.lua's header. The raid it sets
+-- is the one DF has selected on that screen
+-- (viewscreen_worldst.army_controller[selected_ac]).
+-- Fitted under DF's options panel (measured from a 1920x1080 screenshot,
+-- 2026-12-12, cells 10x16 px): left edge on that panel's left edge (px
+-- 1340, column 134), right edge against the "Center on fort" column's frame
+-- (px 1730), top row on the row holding that panel's bottom border, so the
+-- two panels share it. Right-anchored like DF's panel; gui/overlay moves
+-- it. version 7 drops the earlier spots.
+--
+-- Layout (rows): 0 the top edge, its band right under DF's own bottom
+-- border so the two run parallel and touching, 1-3 the button (DF's
+-- height), 4 the bottom edge. Columns: 0 and
+-- the last are the side edges, 1 and the second last dark, the button
+-- between, inset 2 columns from each edge as DF's buttons are.
+--
+-- HOW THE LABEL SITS ON THE ART (2026-12-12). Tried and failed in play:
+--   - a plain letter (pen ch) always paints its cell's background colour,
+--     so it sat in a black box on the button;
+--   - pen top_of_text / bottom_of_text (letter halves over a sprite) drew
+--     no letters at all.
+-- Now each letter is drawn as a sprite itself: DF keeps its text font as
+-- textures (df.global.init.font.small_font_texpos, one per character), so
+-- the letter's texture goes in the foreground over the button art in the
+-- background (write_to_lower / keep_lower), as two stacked sprites with no
+-- box. Confirmed in play 2026-12-12.
+TakePrisoners = defclass(TakePrisoners, overlay.OverlayWidget)
+TakePrisoners.ATTRS{
+    desc = 'Take prisoners button for raids, on the world map mission screen.',
+    default_pos = { x = -20, y = 44 },
+    default_enabled = true,
+    viewscreens = 'world/MISSION_DETAILS',
+    frame = { w = 39, h = 5 },
+    version = '7',
+    visible = function()
+        return engine_ready() and raids ~= nil and raids.mission_screen_raid() ~= nil
+    end,
+}
+
+-- DF's button art: vanilla_interface graphics_interface.txt, sprite page
+-- INTERFACE_BITS (8x12 tiles). Each is a 3x3 block (corners, edges,
+-- middle), stretched to the button by repeating its middle column.
+--   on : BUTTON_CATEGORY_RECTANGLE_ON at 26,9. Middle (24,124,54), the
+--        exact green of DF's raid toggles in a mission screen screenshot.
+--   off: BUTTON_CATEGORY_RECTANGLE at 12,16. Middle (78,71,78), the exact
+--        grey of DF's raid intents not chosen.
+local TAKE_BUTTON_ART = { on = { x = 26, y = 9 }, off = { x = 12, y = 16 } }
+
+-- The panel edge. DF's own window border sprites (BORDER_* on
+-- INTERFACE_BITS) have knotted corners several tiles big, too large for a
+-- panel this small, so the edge is drawn from pixels in the colours of the
+-- band around DF's options panel, sampled from the same screenshot pixel by
+-- pixel from the outside in (DF's is 7 sprite pixels thick: the first try
+-- at 4 read as a thin border), then the panel's dark fill (28,28,28).
+-- Alpha 0 rounds off each outer corner pixel. All four sides have the
+-- band, the top one sitting flush under DF's border (2026-12-12: a top row
+-- without a band, sharing DF's, did not read as a panel of its own).
+-- createTileset reads each pixel as 0xAABBGGRR (bytes R,G,B,A in memory):
+-- written as 0xRRGGBBAA the gold came out magenta (2026-12-12).
+local function rgba(r, g, b, a)
+    return ((a or 255) << 24) | (b << 16) | (g << 8) | r
+end
+local PANEL_BAND = { rgba(167, 98, 36), rgba(228, 170, 46), rgba(255, 224, 55), rgba(238, 183, 44),
+                     rgba(211, 143, 29), rgba(53, 35, 5), rgba(0, 0, 10) }
+local PANEL_FILL = rgba(28, 28, 28)
+local panel_handles = nil   -- the 9 tiles (3x3: corners, edges, middle), made once
+
+local function panel_tiles()
+    if panel_handles then return panel_handles end
+    local W, H = 8, 12
+    local px = {}
+    for ty = 0, 3 * H - 1 do
+        for tx = 0, 3 * W - 1 do
+            local i, j = tx // W, ty // H      -- which of the 3x3 tiles
+            local x, y = tx % W, ty % H        -- pixel inside it
+            -- Distance in from the panel's outer edge, for edge tiles only.
+            local dx = (i == 0) and x or ((i == 2) and (W - 1 - x) or 99)
+            local dy = (j == 0) and y or ((j == 2) and (H - 1 - y) or 99)
+            local d = math.min(dx, dy)
+            local c = PANEL_BAND[d + 1] or PANEL_FILL
+            if dx == 0 and dy == 0 then c = 0 end
+            px[#px + 1] = c
+        end
+    end
+    panel_handles = dfhack.textures.createTileset(px, 3 * W, 3 * H, W, H)
+    return panel_handles
+end
+
+-- The texture DF draws a text character with, or nil.
+local function font_tile(ch)
+    local t
+    pcall(function() t = df.global.init.font.small_font_texpos[ch:byte()] end)
+    if t and t > 0 then return t end
+    return nil
+end
+
+-- The raid on the mission screen, or nil.
+local function mission_raid()
+    if not (active and raids) then return nil end
+    return raids.mission_screen_raid()
+end
+
+local TAKE_LABEL = 'Take prisoners'
+
+function TakePrisoners:onRenderBody(dc)
+    local ac = mission_raid()
+    local on = ac ~= nil and raids.get_take(ac)
+    local w, h = dc.width, dc.height
+    local graphics = dfhack.screen.inGraphicsMode()
+
+    -- Text mode: plain colour blocks and the label on the button's middle row.
+    if not graphics then
+        local bg = on and COLOR_GREEN or COLOR_DARKGREY
+        dc:fill(0, 0, w - 1, h - 1, { ch = 32, bg = COLOR_BLACK })
+        dc:fill(2, 1, w - 3, h - 2, { ch = 32, bg = bg })
+        dc:seek(4, 2):string(TAKE_LABEL, { fg = COLOR_WHITE, bg = bg })
+        return
+    end
+
+    local panel = panel_tiles()
+    local art = on and TAKE_BUTTON_ART.on or TAKE_BUTTON_ART.off
+    for y = 0, h - 1 do
+        local prow = (y == 0) and 0 or ((y == h - 1) and 2 or 1)
+        for x = 0, w - 1 do
+            local pcol = (x == 0) and 0 or ((x == w - 1) and 2 or 1)
+            if prow == 1 and x >= 2 and x <= w - 3 then
+                -- The button: art rows 0, 1, 2 on its three rows; column 0
+                -- and 2 at its ends, 1 between. Looked up every frame: a
+                -- texpos can change when DF reloads its textures.
+                local brow = y - 1
+                local bcol = (x == 2) and 0 or ((x == w - 3) and 2 or 1)
+                local btile = dfhack.screen.findGraphicsTile('INTERFACE_BITS', art.x + bcol, art.y + brow)
+                -- Background layer: the panel's dark fill (the art's corner
+                -- pixels are transparent), then the button art over it.
+                dc:seek(x, y):char(' ', { tile = dfhack.textures.getTexposByHandle(panel[5]), write_to_lower = true })
+                -- The label on the middle row, two cells into the button as
+                -- DF places it.
+                local k = x - 4
+                local glyph = (y == 2 and k >= 0 and k < #TAKE_LABEL)
+                    and font_tile(TAKE_LABEL:sub(k + 1, k + 1)) or nil
+                if glyph then
+                    dc:seek(x, y):char(' ', { tile = btile, write_to_lower = true })
+                    dc:seek(x, y):char(' ', { tile = glyph, keep_lower = true })
+                else
+                    dc:seek(x, y):char(' ', { tile = btile, keep_lower = true })
+                end
+            else
+                dc:seek(x, y):char(' ', { tile = dfhack.textures.getTexposByHandle(panel[prow * 3 + pcol + 1]) })
+            end
+        end
+    end
+end
+
+function TakePrisoners:onInput(keys)
+    if keys.CUSTOM_CTRL_P or (keys._MOUSE_L and self:getMousePos()) then
+        local ac = mission_raid()
+        if ac then raids.set_take(ac, not raids.get_take(ac)) end
+        return true
+    end
+end
+
+OVERLAY_WIDGETS.takeprisoners = TakePrisoners
 
 -- ==========================================
 -- COMMAND

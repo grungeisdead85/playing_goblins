@@ -10,8 +10,11 @@ How
   civs with USE_EVIL_ANIMALS get them). The giant cave spider and voracious
   cave crawler are CAVE animals: dwarves can have them too, and they gain
   the same training in dwarven forts (decided 2026-11-28).
-  Surface OGRE is not here: it has no pet tokens, so no civ ever brings
-  one; only the blind cave ogre appears in the goblin embark list.
+  Surface OGRE has no pet tokens, so it never appears in the embark list, but
+  goblin forts do get them (caravans, captures), and they wear gear as war
+  beasts like the blind cave ogre (2026-12-12). It only needs training here:
+  trade.lua sets its price at load, as it does for every EQUIPS + CAN_LEARN
+  creature.
 
 Values (embark cost reads as about half of PETVALUE: beak dog PETVALUE 50
 costs 26, blind cave ogre PETVALUE 500 costs about 250)
@@ -21,13 +24,15 @@ costs 26, blind cave ogre PETVALUE 500 costs about 250)
 Training (vanilla gives none of these any training)
   TRAINABLE_WAR   war training only
   TRAINABLE       war and hunting training
-  TROLL, BLIND_CAVE_OGRE   war: big brutes, goblin muscle
+  TROLL, BLIND_CAVE_OGRE, OGRE   war: big brutes, goblin muscle
   BEAK_DOG                 war and hunting: already rides and is a common
                            domestic animal
   SPIDER_CAVE_GIANT        war and hunting
   VORACIOUS_CAVE_CRAWLER   war: 900000, fifteen times a goblin, far too big
                            for vermin
-  MANERA                   war: goblin-sized (60000) goblin beast
+  MANERA                   hunting: goblin-sized (60000) ceiling ambusher
+                           (vanilla: crawls along cavern ceilings waiting
+                           for prey); changed from war 2026-12-13
   BLIND_CAVE_BEAR          war: a 200000 predator and mount; vanilla's
                            grizzly and polar bears are trainable already
   (Sizes: vanilla grown BODY_SIZE. A goblin is 60000, a dog 30000, a cat
@@ -59,9 +64,12 @@ COMMON_DOMESTIC_PET)
 
 [SELECT_CREATURE:MANERA]
   [PETVALUE:50]
-  [TRAINABLE_WAR]
+  [TRAINABLE_HUNTING]
 
 [SELECT_CREATURE:BLIND_CAVE_OGRE]
+  [TRAINABLE_WAR]
+
+[SELECT_CREATURE:OGRE]
   [TRAINABLE_WAR]
 
 [SELECT_CREATURE:BEAK_DOG]

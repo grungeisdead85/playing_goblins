@@ -748,7 +748,10 @@ function prioritize_snatch_job(unit_id, rec)
         local j = b.jobs[i]
         if j and j.job_type == df.job_type.CageLargeCreature then
             local w = dfhack.job.getWorker(j)
-            if w and (w.id == unit_id or is_excluded_snatcher(w)) then
+            -- A raid captor (raids.lua, CAPTORS) keeps the job he was given
+            -- for his own captive even when he is not a Snatcher.
+            if w and (w.id == unit_id
+                or (is_excluded_snatcher(w) and not (rec and rec.captor_id == w.id))) then
                 local target = df.unit.find(unit_id)
                 if target and target.relationship_ids
                     and target.relationship_ids.Dragger == w.id then
@@ -836,7 +839,9 @@ function restore_kill_orders(uid, squad_ids)
     end
 end
 
-local function subdue_and_assign(u, cage, explicit)
+-- message: the announcement; nil gives the downed-in-combat one. Raid
+-- captives (take_raid_captive, below) pass their own.
+local function subdue_and_assign(u, cage, explicit, message)
     local orig_civ = u.civ_id
     if orig_civ < 0 then
         local hf = df.historical_figure.find(u.hist_figure_id)
@@ -904,7 +909,7 @@ local function subdue_and_assign(u, cage, explicit)
     cages.assign_to_cage(cage, u.id)
     prioritize_snatch_job(u.id, rec)
     if start_combat_watch then start_combat_watch() end
-    slavery.announce(slavery.unit_name(u) .. ' is incapacitated and marked for the dungeon.', COLOR_YELLOW)
+    slavery.announce(message or (slavery.unit_name(u) .. ' is incapacitated and marked for the dungeon.'), COLOR_YELLOW)
 end
 
 function set_snatch(u, on)
@@ -977,6 +982,29 @@ function set_snatch(u, on)
     sync_snatch_haul_suppression()
     cages.assign_to_cage(cage, u.id)
     slavery.announce('Sending a snatcher for ' .. slavery.unit_name(u) .. '.', COLOR_YELLOW)
+    slavery.save()
+    start_baby_watch()
+    return true
+end
+
+-- ==========================================
+-- RAID CAPTIVES (raids.lua)
+-- ==========================================
+-- A prisoner the raiders dragged home walks in at the map edge already in
+-- hand, so it skips the grab: the same state as a downed outsider
+-- (subdue_and_assign above), pacified for the haul and assigned to the
+-- nearest reachable empty dungeon cage, its own civ (orig_civ) kept for
+-- breaking in. The haul's escape rolls (contest.lua) still apply.
+-- False when no such cage is free; raids.lua tries again on a later poll.
+function take_raid_captive(u, orig_civ, from_site)
+    if not u then return false end
+    local cage = cages.assigned_cage_of(u.id) or cages.find_free_cage(u)
+    if not cage then return false end
+    -- subdue_and_assign reads the captive's own civ from u.civ_id.
+    if orig_civ and orig_civ >= 0 then u.civ_id = orig_civ end
+    training.leave_training(u)
+    subdue_and_assign(u, cage, true, ('%s was dragged back from %s and marked for the dungeon.'):format(
+        slavery.unit_name(u), from_site or 'the raid'))
     slavery.save()
     start_baby_watch()
     return true

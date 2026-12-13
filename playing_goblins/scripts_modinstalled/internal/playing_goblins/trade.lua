@@ -403,6 +403,54 @@ local function unlock_goblin_heavy_weapons()
     end
 end
 
+-- ==========================================
+-- 1C. FILL THE FORT CIV'S GEAR FROM THE RAWS
+-- ==========================================
+-- World generation can leave item types out of a civ even though its entity
+-- raws list them as COMMON. pg-gear-probe (2026-12-12) found the fort civ
+-- missing gambeson, scale mail coat, shirt, cloak, helm, cap, closed coif,
+-- shoes, low boots, socks and mail leggings, all present in GOBLIN_PLAYABLE's
+-- raws. A type missing from entity.resources shows as "(foreign)" in the
+-- uniform screen and cannot be made. This copies every type the raws list
+-- into the fort's civ and site government, the same way 1B adds heavy weapons.
+-- Only adds, never removes, and only for GOBLIN_PLAYABLE forts.
+-- resources field = entity_raw.equipment field (both hold itemdef subtype indices)
+local GEAR_FIELDS = {
+    weapon_type   = 'weapon_id',
+    ammo_type     = 'ammo_id',
+    armor_type    = 'armor_id',
+    helm_type     = 'helm_id',
+    gloves_type   = 'gloves_id',
+    shoes_type    = 'shoes_id',
+    pants_type    = 'pants_id',
+    shield_type   = 'shield_id',
+    trapcomp_type = 'trapcomp_id',
+    toy_type      = 'toy_id',
+    tool_type     = 'tool_id',
+    siegeammo_type = 'siegeammo_id',
+}
+
+local function fill_goblin_gear_from_raws()
+    if not dfhack.isMapLoaded() then return end
+    local civ = df.historical_entity.find(df.global.plotinfo.civ_id)
+    local er = civ and civ.entity_raw
+    if not (er and er.code == 'GOBLIN_PLAYABLE') then return end
+    local grp = df.historical_entity.find(df.global.plotinfo.group_id)
+    for _, ent in ipairs({ civ, grp }) do
+        if ent and ent.resources then
+            for res_field, raw_field in pairs(GEAR_FIELDS) do
+                -- pcall: a field missing from this DF build skips that category only
+                pcall(function()
+                    local ids = er.equipment[raw_field]
+                    for i = 0, #ids - 1 do
+                        append_unique_i16(ent.resources[res_field], ids[i])
+                    end
+                end)
+            end
+        end
+    end
+end
+
 -- Strips embark-hazardous heavy tools (Great Pick, Great Axe, Halberd) from
 -- GOBLIN_PLAYABLE civs outside Fortress Mode so a later embark never hands
 -- goblins unwieldable starting picks or woodcutting axes.
@@ -1401,6 +1449,7 @@ function start()
     if restored then save() end
     apply_petvalues()
     unlock_goblin_heavy_weapons()
+    fill_goblin_gear_from_raws()
     unlock_work_beast_armor_sizing()
     babysnatcher_fort = read_babysnatcher_fort()
     if babysnatcher_fort then
