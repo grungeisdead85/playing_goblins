@@ -79,6 +79,21 @@ local REPEAT_KEY        = 'playing_goblins_slavery'
 -- Maintenance poll; combat capture shifts to every 1 tick while hostiles are present.
 POLL_TICKS = 20
 
+-- Slow cycle. Work that is not timing-critical (titles, uniforms, pet unlocks,
+-- the dead-fort guard, barracks training, goblin cruelty) runs once every
+-- SLOW_EVERY polls (100 ticks at POLL_TICKS 20) instead of every poll. Each
+-- piece has its own phase, so the cycle's cost is spread across polls rather
+-- than landing on one. Captures, snatching, breaking, baby holds, slave
+-- reversions and work beast combat duty stay on every poll.
+-- Measured 2026-12-14 (pg-cost): eight full units.active sweeps per poll,
+-- 2.6 ms per poll with no slaves on 122 units.
+SLOW_EVERY = 5
+local SLOW_PHASE = { beasts = 0, units_1b = 1, dead_fort = 2, training = 3, cruelty = 4 }
+local poll_count = 0
+-- Fort work beast unit ids, rebuilt by the slow beast sweep; other polls run
+-- combat duty on these without walking every unit.
+local beast_ids = {}
+
 -- ==========================================
 -- STATE
 -- ==========================================
@@ -247,8 +262,16 @@ end
 -- BEAR_GRIZZLY=20000, TROLL=25000, HORSE=50000, CROCODILE_CAVE=60000.
 AUTO_BEAST_MIN_SIZE = 3000
 
+-- Flag name -> enum index, looked up once per name (false if unknown).
+-- caste_flag runs hundreds of times a poll (pg-cost, 2026-12-14).
+local CASTE_FLAG_IDX = {}
+
 function caste_flag(u, name)
-    local fl = df.caste_raw_flags[name]
+    local fl = CASTE_FLAG_IDX[name]
+    if fl == nil then
+        fl = df.caste_raw_flags[name] or false
+        CASTE_FLAG_IDX[name] = fl
+    end
     if not fl or not u then return false end
     return dfhack.units.casteFlagSet(u.race, u.caste, fl)
 end
@@ -263,8 +286,10 @@ function is_living_creature(u)
     return true
 end
 
+-- CAN_LEARN first: most units (animals) fail there with one C call, before
+-- is_living_creature's four. Both are pure checks, so the order changes nothing.
 function is_living_sapient(u)
-    return is_living_creature(u) and caste_flag(u, 'CAN_LEARN')
+    return u ~= nil and caste_flag(u, 'CAN_LEARN') and is_living_creature(u)
 end
 
 function is_boss_caste(u)
@@ -435,16 +460,20 @@ end
 -- Fort-owned tame intelligent work beast (Troll, Blind Cave Ogre, Manera,
 -- or any modded CAN_LEARN evil/cave minion) — distinct from state.slaves.
 function is_work_beast(u)
-    if not goblin_fort or not u or is_slave(u) or is_breaking(u) then return false end
-    if dfhack.units.isDead(u) or not dfhack.units.isActive(u) then return false end
+    if not goblin_fort or not u then return false end
+    -- Cheap field reads first: most units fail on civ or tame here, before the
+    -- tostring() lookups in is_slave/is_breaking and the C calls below.
+    -- Every check is a pure test, so the order gives the same answer.
     if u.civ_id ~= df.global.plotinfo.civ_id then return false end
     if not u.flags1.tame or u.flags1.incoming or u.flags1.merchant or u.flags1.diplomat
         or u.flags2.visitor or u.flags2.visitor_uninvited
         or u.flags2.locked_in_for_trading then
         return false
     end
-    if dfhack.units.isCitizen(u, true) then return false end
-    return caste_flag(u, 'CAN_LEARN')
+    if is_slave(u) or is_breaking(u) then return false end
+    if dfhack.units.isDead(u) or not dfhack.units.isActive(u) then return false end
+    if not caste_flag(u, 'CAN_LEARN') then return false end
+    return not dfhack.units.isCitizen(u, true)
 end
 
 -- One of the fort's own: a citizen (an insane one too), a DF resident, a
@@ -655,9 +684,18 @@ local function poll()
 
     local now = now_ticks()
     local claimed_gear = nil
+
+    -- This poll's place in the slow cycle (0 .. SLOW_EVERY - 1).
+    poll_count = poll_count + 1
+    local phase = poll_count % SLOW_EVERY
+
+    -- Units still in world.units.active. Only section 1 reads it, and only
+    -- for slaves, so the sweep is skipped when there are none.
     local active_units = {}
-    for _, au in ipairs(df.global.world.units.active) do
-        active_units[au.id] = true
+    if next(state.slaves) ~= nil then
+        for _, au in ipairs(df.global.world.units.active) do
+            active_units[au.id] = true
+        end
     end
 
     -- 1. Prune dead slaves, catch wild reversions, sync titles, feelings, and combat gear.
@@ -718,8 +756,25 @@ local function poll()
 
     -- 1-beast. Title casing, combat duty, and EQUIPS-gated uniforms for fort
     -- work beasts (Trolls, Blind Cave Ogres, Maneras, and modded CAN_LEARN beasts).
-    for _, u in ipairs(df.global.world.units.active) do
+    -- Slow phase: the full sweep below (titles, duty, uniforms) also rebuilds
+    -- beast_ids. Every other poll: combat duty only, on the cached ids, so
+    -- duty keeps its 20-tick timing. A new beast is picked up within one cycle.
+    local beast_phase = (phase == SLOW_PHASE.beasts)
+    if not beast_phase then
+        for _, id in ipairs(beast_ids) do
+            local u = df.unit.find(id)
+            if u and is_work_beast(u) and not u.flags1.caged and not u.flags1.chained then
+                if duty.enforce_combat_slave_duty(u) then changed = true end
+            end
+        end
+    else
+        beast_ids = {}
+    end
+    -- Empty table off-phase, so the sweep's body below runs only on the slow phase.
+    local beast_sweep = beast_phase and df.global.world.units.active or {}
+    for _, u in ipairs(beast_sweep) do
         if is_work_beast(u) then
+            beast_ids[#beast_ids + 1] = u.id
             local cr = df.global.world.raws.creatures.all[u.race]
             local cs = cr and cr.caste[u.caste]
             local rname = (cs and cs.caste_name and cs.caste_name[0] ~= '' and cs.caste_name[0])
@@ -764,8 +819,11 @@ local function poll()
 
     -- 1b. Register fort-born Domesticated offspring of slave mothers, mark caged outsiders,
     -- and unlock caged/tamed PET_EXOTIC beasts so DF lists them in Creatures -> Other/Pets.
-    local sm_ready = cages.has_slave_master()
-    for _, u in ipairs(df.global.world.units.active) do
+    -- Slow phase: born slaves, the caged outsiders' marauder flag (section 2
+    -- also sets it when a snatch lands) and PET_EXOTIC unlocks change rarely.
+    local units_1b = (phase == SLOW_PHASE.units_1b) and df.global.world.units.active or {}
+    local sm_ready = (phase == SLOW_PHASE.units_1b) and cages.has_slave_master()
+    for _, u in ipairs(units_1b) do
         if is_living_sapient(u) and not is_slave(u) then
             local key_u = tostring(u.id)
             local juvenile = (u.profession == df.profession.BABY or u.profession == df.profession.CHILD)
@@ -1123,8 +1181,12 @@ local function poll()
     end
 
     -- 2b. Dead-fort guard: release pacified captives if no free citizens remain.
-    local any_free_citizen = false
-    for _, c in ipairs(df.global.world.units.active) do
+    -- Slow phase: a fort running out of free citizens is not a timing matter.
+    -- Off-phase, any_free_citizen starts true so nothing is released.
+    local dead_fort_phase = (phase == SLOW_PHASE.dead_fort)
+    local any_free_citizen = not dead_fort_phase
+    local units_2b = dead_fort_phase and df.global.world.units.active or {}
+    for _, c in ipairs(units_2b) do
         if c.civ_id == our_civ and not dfhack.units.isDead(c) and not c.flags1.caged
             and not c.flags1.tame and not is_slave(c)
             and not state.snatch_marks[tostring(c.id)]
@@ -1156,7 +1218,8 @@ local function poll()
     duty.sync_combat_train_jobs()
 
     -- 1e-train. War/hunting slave barracks demonstrations, sparring, drills, archery.
-    if training.poll() then changed = true end
+    -- Slow phase: joining barracks events; live sessions keep their own 1-tick watch.
+    if phase == SLOW_PHASE.training and training.poll() then changed = true end
 
     -- 3a. Keep the Snatchers Work Detail present, sync HAUL_ANIMALS gating, and reconcile titles.
     if snatching.ensure_snatch_work_detail() then changed = true end
@@ -1164,7 +1227,10 @@ local function poll()
     if snatching.sync_snatcher_titles() then changed = true end
 
     -- 3b. Goblin waterfall-of-cruelty thoughts, mist neutralization, and slave torment.
-    feelings.poll_goblin_cruelty()
+    -- Slow phase: cruelty cooldowns are 600 to 6000 ticks, so 100-tick checks
+    -- lose nothing there. A Waterfall or EMPATHY record can now count once in
+    -- DF's 100-tick stress tally before it is flipped.
+    if phase == SLOW_PHASE.cruelty then feelings.poll_goblin_cruelty() end
 
     -- 4. Releases still marked (breaking.release): a baby once it is a child,
     --    and any mark left in a save (the click's tick timer does not survive

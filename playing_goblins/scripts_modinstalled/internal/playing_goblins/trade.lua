@@ -479,7 +479,14 @@ end
 -- civs in the world) plus any caged, tame, or enslaved race in the fort in DF's
 -- Forge / Work Order "Specify size" armor menu (gated on OCCURS_AS_ENTITY_RACE).
 -- Restored on map unload so worldgen and non-goblin embarks stay untouched.
+-- Races already checked this session, hit or miss. Without this, every tame
+-- livestock race (no EQUIPS + CAN_LEARN, so the flag never sets) re-walked all
+-- its castes on every poll. Cleared with the flags in restore_work_beast_armor_sizing().
+local sizing_checked = {}
+
 local function enable_armor_sizing_race(race_id)
+    if sizing_checked[race_id] then return end
+    sizing_checked[race_id] = true
     local fl_idx = df.creature_raw_flags.OCCURS_AS_ENTITY_RACE
     if fl_idx == nil then return end
     local cr = df.global.world.raws.creatures.all[race_id]
@@ -525,6 +532,7 @@ end
 
 local function restore_work_beast_armor_sizing()
     local fl_idx = df.creature_raw_flags.OCCURS_AS_ENTITY_RACE
+    sizing_checked = {}
     if fl_idx == nil or not dfhack.isWorldLoaded() then
         temp_entity_races = {}
         return
@@ -1013,14 +1021,25 @@ local function is_babysnatcher_entity(ent_id)
     return has_entity_flag(er, 'BABYSNATCHER'), ent
 end
 
+-- Module envs resolved once, then reused. reqscript() measured 1.1 ms per call
+-- in a full load order (pg-cost, 2026-12-14), and poll() made two every run,
+-- about half its cost. Only a successful load is kept, so a failed one retries.
+local slavery_env, links_env = nil, nil
+
 local function get_slavery_mod()
-    local ok, sl = pcall(reqscript, 'internal/playing_goblins/slavery')
-    return (ok and sl) or nil
+    if not slavery_env then
+        local ok, sl = pcall(reqscript, 'internal/playing_goblins/slavery')
+        if ok and sl then slavery_env = sl end
+    end
+    return slavery_env
 end
 
 local function get_links_mod()
-    local ok, lk = pcall(reqscript, 'internal/playing_goblins/slavery/links')
-    return (ok and lk) or nil
+    if not links_env then
+        local ok, lk = pcall(reqscript, 'internal/playing_goblins/slavery/links')
+        if ok and lk then links_env = lk end
+    end
+    return links_env
 end
 
 -- Picks one of ent_id's world sites (other than this fortress) to record
@@ -1211,8 +1230,9 @@ local function poll()
     local active_units = {}
     for _, au in ipairs(df.global.world.units.active) do
         active_units[au.id] = true
-        if not dfhack.units.isDead(au)
-            and (au.flags1.caged or (au.civ_id == our_civ_id and au.flags1.tame)) then
+        -- Cheap flag reads first; isDead (a C call) only for caged or our tame units
+        if (au.flags1.caged or (au.civ_id == our_civ_id and au.flags1.tame))
+            and not dfhack.units.isDead(au) then
             enable_armor_sizing_race(au.race)
         end
     end
