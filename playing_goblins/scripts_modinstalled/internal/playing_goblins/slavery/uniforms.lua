@@ -221,10 +221,24 @@ local function find_slave_shield(u, upos, claimed, tried, now)
     return best
 end
 
+-- TORCHLIGHT LANTERNS (2026-12-18): Torchlight's lanterns are PANTS items
+-- (ITEM_PANTS_TORCHLIGHT_LANTERN and every coloured one) that hang from the
+-- belt, so size means nothing for them. Without this, a goblin-made lantern
+-- (adult size 60k) never fit a troll (250k), and a troll's uniform lantern
+-- was never queued. Matched by id prefix, so Torchlight need not be installed.
+local TORCHLIGHT_LANTERN_PREFIX = 'ITEM_PANTS_TORCHLIGHT_LANTERN'
+local function is_torchlight_lantern(it)
+    if not it or it:getType() ~= df.item_type.PANTS then return false end
+    local st = it.subtype
+    return st ~= nil and st.id:sub(1, #TORCHLIGHT_LANTERN_PREFIX) == TORCHLIGHT_LANTERN_PREFIX
+end
+
 -- Matches DF's species armor sizing (strict 6:7 adultsize ratio: 60k Goblin/Elf/Dwarf
 -- armors fit each other, while 70k Human requires Human-sized armor).
+-- Torchlight lanterns fit everyone (above).
 local function armor_fits_unit(it, u)
     if not it or not u then return false end
+    if is_torchlight_lantern(it) then return true end
     local ok_mr, mr = pcall(function() return it:getMakerRace() end)
     if not ok_mr or mr == nil or mr < 0 then return true end
     if mr == u.race then return true end
@@ -259,6 +273,14 @@ end
 local function queue_slave_pickup(u, item_id)
     local unif = u.uniform
     if not unif then return end
+    -- A lantern is sized for its wearer before DF's pickup job sees it, so
+    -- DF's own size check passes too. maker_race is the field DFHack's
+    -- resize-armor changes; the lantern keeps that size until whoever takes
+    -- it next is queued for it and it is resized again.
+    local lantern = df.item.find(item_id)
+    if is_torchlight_lantern(lantern) and lantern.maker_race ~= u.race then
+        lantern.maker_race = u.race
+    end
     local clothing = unif.uniforms.CLOTHING
     local has_c = false
     for _, id in ipairs(clothing) do
