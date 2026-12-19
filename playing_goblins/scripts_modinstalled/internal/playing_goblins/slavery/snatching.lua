@@ -13,8 +13,9 @@
 --   Requires a Dungeon zone and a reachable empty built cage inside the
 --   dungeon (temporarily detached from Dungeon relations during the haul so
 --   DF's CageLargeCreature job can run). Enslaving still requires a Slave Master.
---   Manual snatching works on any living creature (except fort-owned tame
---   non-sapients). Auto combat-capture is split into two Standing Orders
+--   Manual snatching works on any living creature, the fort's own tame
+--   animals and work beasts included (2026-12-19: DF only cages a tame animal
+--   from a pen or another cage). Auto combat-capture is split into two Standing Orders
 --   switches: capture_downed (sapients, default ON) and
 --   capture_downed_beasts (non-sapients >= size_cur 3000 / dog-sized,
 --   default OFF; predators/bosses/large beasts >= 15000 require true

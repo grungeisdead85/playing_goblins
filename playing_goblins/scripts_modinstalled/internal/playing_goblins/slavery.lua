@@ -587,8 +587,12 @@ function can_move_off_chain(u)
         and not is_slave(u) and not is_work_beast(u) and u.flags1.chained == true
 end
 
--- Any living uncaged, unchained creature (including own slaves; excluding
--- fort-owned tame beasts, which already have native cage controls).
+-- Any living uncaged, unchained creature, our own included: citizens, slaves,
+-- and (2026-12-19) our tame livestock and work beasts. DF only cages a tame
+-- animal that comes from a pen or another cage, so the snatch is the way to
+-- cage one anywhere. The fort's own go by the quiet 'own_snatch' path
+-- (snatching.set_snatch): cage assigned, DF hauls, nothing pacified, so a
+-- beast keeps its civ, taming and training.
 function can_snatch(u)
     if not goblin_fort or not is_living_creature(u) or not is_on_active_map(u) then
         return false
@@ -598,11 +602,6 @@ function can_snatch(u)
     end
     -- On its way into a dungeon cage already: no snatch on top of the move.
     if is_moving(u) then return false end
-    if is_work_beast(u) then return false end
-    local our_civ = df.global.plotinfo.civ_id
-    if u.civ_id == our_civ and u.flags1.tame and not caste_flag(u, 'CAN_LEARN') then
-        return false
-    end
     return true
 end
 

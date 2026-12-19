@@ -240,17 +240,17 @@ end
 -- ==========================================
 -- CAPTIVES AND THE SLAUGHTER MARK (used by the overlays)
 -- ==========================================
--- A captive here is a living sapient (CAN_LEARN, the same caste flag DF's
--- butcherable test reads) that is caged. Only sapients: DF's own menus
--- already handle animals, and sapients are what was tested.
+-- A captive here is any living unit in a cage (2026-12-19): prisoners,
+-- slaves, our own livestock and work beasts alike, so the cage is one place
+-- to mark anything in it. The mark is DF's own slaughter flag, the same one
+-- the vanilla livestock button sets.
 -- CAGES ONLY. Chains were tried (2026-11-28) and dropped: the chained unit
 -- walked off its chain, lost flags1.chained while the chain still pointed
 -- at it, and was never slaughtered. A cage holds its unit; a chain does
 -- not, and slaughter needs the unit to stay put until fetched.
 function is_captive(u)
     if not u or dfhack.units.isDead(u) then return false end
-    if not u.flags1.caged or u.flags2.locked_in_for_trading then return false end
-    return dfhack.units.casteFlagSet(u.race, u.caste, df.caste_raw_flags.CAN_LEARN)
+    return u.flags1.caged and not u.flags2.locked_in_for_trading
 end
 
 -- unit.flags2.slaughter (original name BUTCHERABLE) is DF's slaughter mark
