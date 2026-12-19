@@ -10,8 +10,9 @@ How
   civs with USE_EVIL_ANIMALS get them). The giant cave spider and voracious
   cave crawler are CAVE animals: dwarves can have them too, and they gain
   the same training in dwarven forts (decided 2026-11-28).
-  Surface OGRE has no pet tokens, so it never appears in the embark list, but
-  goblin forts do get them (caravans, captures), and they wear gear as war
+  Surface OGRE has no pet tokens but does appear in the embark list for some
+  goblin civs (seen in play); goblin forts also get them from caravans and
+  captures, and they wear gear as war
   beasts like the blind cave ogre (2026-12-12). It only needs training here:
   trade.lua sets its price at load, as it does for every EQUIPS + CAN_LEARN
   creature.
